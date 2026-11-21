@@ -382,6 +382,8 @@ impl AppState {
 
         // 记一笔「上次启动」，详情页显示「2 小时前」用
         self.mark_version_played(version_id);
+        // 备份会话标记：退出备份在进程结束后补，启动器被关 / 崩溃时下次启动补。
+        self.note_backup_session(version_id);
 
         // 后台跑：读日志 + 判就绪 + 等退出 + 推终态
         let state = Arc::clone(self);
@@ -917,6 +919,7 @@ async fn run_session(
     };
 
     debug!(version = version_id, ?phase, duration_ms, "游戏会话结束");
+    let ended_version = version_id.clone();
     sink(LaunchEvent::Status(LaunchStatus {
         session_id: session_id.clone(),
         version_id,
@@ -929,6 +932,12 @@ async fn run_session(
     }));
 
     state.launches.remove(&session_id);
+    // 退出后补一次存档备份。等 1.5 秒让游戏把 region 写完、松开 session.lock；
+    // 启动器没开时错过的那次，由启动时的后台检查补。
+    let backup_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        backup_state.backup_after_game_exit(ended_version).await;
+    });
 }
 
 /// `--assetIndex` 用哪个名字，也就是 `assets/indexes/<name>.json` 的文件名。

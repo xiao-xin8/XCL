@@ -41,6 +41,8 @@ tokio-util = { version = "0.7", features = ["rt"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 # 解 level.dat 的 gzip。zip 已经在用同一份 flate2，单独引出来不增加编译负担。
 flate2 = "1"
+# 建筑蓝图（.litematic）：serde 反序列化 NBT。MIT/Apache。
+fastnbt = "2.6"
 # 存档地图预览：读 region、解区块、按版本上色。只读，输出 RGBA。
 conic-worldmap = "0.1"
 # 渲染结果是裸 RGBA，用它编码 PNG。锁文件里本来就有（传递依赖）。

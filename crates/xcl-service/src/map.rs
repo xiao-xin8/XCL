@@ -1,20 +1,25 @@
-//! 存档地图瓦片：把一个世界切成 256×256 的瓦片，按需渲染 + 磁盘缓存。
+//! 存档地图瓦片：把一个世界切成 128×128 的瓦片，按需渲染 + 磁盘缓存。
 //!
-//! 渲染交给 `conic-worldmap`，这里负责
-//! 瓦片坐标换算、降采样、编码 PNG、缓存。前端拿瓦片自己拼成可拖动缩放的地图。
+//! 渲染交给地图渲染库，这里负责瓦片坐标换算、降采样、编码 PNG、缓存，
+//! 以及「存档 × 维度」的 WorldMap 复用。前端拿瓦片自己拼成可拖动缩放的地图。
 //!
-//! 三个必须记住的约束：
+//! 四个必须记住的约束：
 //!
 //! 1. 库是 1 方块 = 1 像素，不做降采样。所以 zoom > 0 时我们先按原始分辨率
-//!    渲染 `256 << zoom` 见方，再由 [`downsample`] 用 box filter 缩到 256。
+//!    渲染 `128 << zoom` 见方，再由 [`downsample`] 用 box filter 缩到 128。
 //!    这也意味着 zoom 每加一级，渲染像素数是 4 倍 —— 所以 zoom 上限压在 2。
-//! 2. `render` 是同步的，必须走 `spawn_blocking`；`WorldMap` 用完即丢
-//!    （它内部缓存 2048 个 chunk，常驻会吃掉几百 MB）。
+//! 2. `render` 是同步的，必须走 `spawn_blocking`；`WorldMap` 内部缓存 2048 个
+//!    chunk。同一个「存档 × 维度」只 open 一次（见 [`MapCache`]），切维度或
+//!    换存档才重建 —— 否则每张瓦片都冷启动，chunk 缓存等于白搭。
 //! 3. 瓦片坐标用「方块坐标右移」，不依赖世界中心：
-//!    `tile = floor(block / (256 * scale))`，zoom 之间没有重叠，拼接不会错位。
+//!    `tile = floor(block / (128 * scale))`，zoom 之间没有重叠，拼接不会错位。
+//! 4. 维度按 namespaced id 传（`minecraft:overworld` 等）。库只认 1.21.6+ 的
+//!    `dimensions/` 布局；旧存档（≤1.21.5）的下界/末地在 `DIM-1`/`DIM1`，
+//!    库不认，[`scan_dimensions`] 也不会把它们列出来。
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use base64::Engine as _;
@@ -27,13 +32,22 @@ use crate::saves::safe_save_dir;
 use crate::AppState;
 
 /// 一个瓦片的边长（像素）。
-pub const TILE_PIXELS: u32 = 256;
+///
+/// 128 是「单张延迟」和「请求数量」之间的平衡点：zoom 0 一张只读 8×8=64 个
+/// 区块、渲 128×128 像素，首屏能很快一片片铺出来；再小（64）瓦片数量会
+/// 爆炸，IPC 请求和缓存小文件都翻几倍，得不偿失。
+pub const TILE_PIXELS: u32 = 128;
 
 /// 最大缩放级别（1 像素 = 4 方块）。
 ///
-/// 每加一级，一个瓦片要读的区块数翻 4 倍：zoom 0 是 256 个，zoom 1 是 1024，
-/// zoom 2 是 4096。再往上就得上分钟了，界面也用不到那么远。
+/// 每加一级，一个瓦片要读的区块数翻 4 倍：zoom 0 是 64 个，zoom 1 是 256，
+/// zoom 2 是 1024。再往上就得等更久，界面也用不到那么远。
 pub const MAX_ZOOM: u32 = 2;
+
+/// 三个标准维度的 namespaced id。
+pub const DIM_OVERWORLD: &str = "minecraft:overworld";
+pub const DIM_NETHER: &str = "minecraft:the_nether";
+pub const DIM_END: &str = "minecraft:the_end";
 
 /// 一张瓦片。
 #[derive(Debug, Clone, Serialize)]
@@ -45,14 +59,68 @@ pub struct MapTile {
     pub empty: bool,
 }
 
+/// 一个可以切过去看的维度。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MapDimension {
+    /// namespaced id，如 `minecraft:the_nether`。
+    pub id: String,
+    /// 展示名：标准维度给中文，自定义维度退回 id 尾段。
+    pub label: String,
+}
+
+/// 复用的世界地图：同一个「存档 × 维度」只 open 一次。
+///
+/// `WorldMap` 内部有 2048 chunk 的 LRU 缓存，跨瓦片共享；每张瓦片都重新
+/// `open` 会把这份缓存整个丢掉（还要重读 level.dat + 重解析颜色表）。这里
+/// 按 key 复用，只在切维度 / 换存档时重建。
+pub(crate) struct MapCache {
+    key: MapCacheKey,
+    world: Arc<WorldMap>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MapCacheKey {
+    version_id: String,
+    folder_name: String,
+    dimension: String,
+}
+
+impl MapCache {
+    /// 命中 key 就直接复用它，否则重新 open 一份并替换掉旧的。
+    fn get_or_open(
+        slot: &mut Option<MapCache>,
+        key: MapCacheKey,
+        world_dir: &Path,
+    ) -> Result<Arc<WorldMap>, AppError> {
+        if let Some(cache) = slot {
+            if cache.key == key {
+                return Ok(Arc::clone(&cache.world));
+            }
+        }
+        let world = WorldMap::open_dimension(world_dir, &key.dimension).map_err(|err| {
+            AppError::new(ErrorCode::Unknown, "这个存档读不出地图", format!("{err}"))
+                .with_hint("这个维度可能来自旧版布局，或者世界目录已经损坏")
+        })?;
+        let world = Arc::new(world);
+        *slot = Some(MapCache {
+            key,
+            world: Arc::clone(&world),
+        });
+        Ok(world)
+    }
+}
+
 impl AppState {
     /// 渲染一张瓦片。只读，不碰存档里的任何文件。
     ///
     /// `zoom = 0` 时 1 像素 = 1 方块；`zoom = n` 时 1 像素 = `1 << n` 方块。
+    /// `dimension` 是 namespaced id，如 `minecraft:the_nether`。
     pub fn render_save_tile(
         &self,
         version_id: &str,
         folder_name: &str,
+        dimension: &str,
         zoom: u32,
         tile_x: i32,
         tile_z: i32,
@@ -71,12 +139,12 @@ impl AppState {
             ));
         }
 
-        let stamp = region_stamp(&region_dir(&world_dir));
+        let stamp = region_stamp(&region_dir(&world_dir, dimension));
         let cache_path = self
             .layout
             .cache_root()
             .join("maps")
-            .join(cache_key(version_id, folder_name, stamp))
+            .join(cache_key(version_id, folder_name, dimension, stamp))
             .join(format!("z{zoom}"))
             .join(format!("{tile_x}_{tile_z}.png"));
 
@@ -87,12 +155,18 @@ impl AppState {
             });
         }
 
-        let world = WorldMap::open(&world_dir).map_err(|err| {
-            AppError::new(ErrorCode::Unknown, "这个存档读不出地图", format!("{err}"))
-                .with_hint("世界可能来自 1.9 之前的版本，或者 level.dat 已经损坏")
-        })?;
+        // 复用「存档 × 维度」的 WorldMap，别每张瓦片都冷启动。
+        let world = {
+            let key = MapCacheKey {
+                version_id: version_id.to_string(),
+                folder_name: folder_name.to_string(),
+                dimension: dimension.to_string(),
+            };
+            let mut slot = self.map_cache.lock().unwrap_or_else(|e| e.into_inner());
+            MapCache::get_or_open(&mut slot, key, &world_dir)?
+        };
 
-        // 瓦片左上角的方块坐标 = tx * 256 * scale；中心在瓦片正中。
+        // 瓦片左上角的方块坐标 = tx * 128 * scale；中心在瓦片正中。
         let origin_x = tile_x.saturating_mul(TILE_PIXELS as i32).saturating_mul(scale);
         let origin_z = tile_z.saturating_mul(TILE_PIXELS as i32).saturating_mul(scale);
         let center_x = origin_x + (TILE_PIXELS as i32 * scale) / 2;
@@ -117,20 +191,94 @@ impl AppState {
             empty: false,
         })
     }
+
+    /// 这个存档里有哪些维度可看。
+    ///
+    /// 直接扫目录，不 open WorldMap（省掉解析颜色表的开销）。
+    pub fn available_dimensions(
+        &self,
+        version_id: &str,
+        folder_name: &str,
+    ) -> Result<Vec<MapDimension>, AppError> {
+        let config = self.config();
+        let resolution = crate::isolation::resolution_for(&self.layout, &config, version_id)?;
+        let saves_dir = resolution.game_dir.join("saves");
+        let world_dir = safe_save_dir(&saves_dir, folder_name)?;
+        if !world_dir.is_dir() {
+            return Err(AppError::not_found(
+                "存档不存在",
+                format!("找不到存档目录 {folder_name}"),
+            ));
+        }
+        Ok(scan_dimensions(&world_dir)
+            .into_iter()
+            .map(|id| MapDimension {
+                label: dimension_label(&id),
+                id,
+            })
+            .collect())
+    }
 }
 
-/// 世界目录里的 region 目录：1.21.6 之前是 `<world>/region`，之后搬进了
-/// `dimensions/minecraft/overworld/region`。两种都要认。
-fn region_dir(world_dir: &Path) -> PathBuf {
+/// 维度对应的 region 目录。
+///
+/// 旧布局（1.21.5 前）只有 `<world>/region`（overworld）；1.21.6+ 每个维度在
+/// `dimensions/<namespace>/<name>/region`。旧布局的下界/末地（`DIM-1`/`DIM1`）
+/// 库不认，这里也不处理 —— 反正 [`scan_dimensions`] 不会把它们列出来。
+fn region_dir(world_dir: &Path, dimension: &str) -> PathBuf {
     let legacy = world_dir.join("region");
     if legacy.is_dir() {
         return legacy;
     }
     world_dir
         .join("dimensions")
-        .join("minecraft")
-        .join("overworld")
+        .join(dimension.replace(':', "/"))
         .join("region")
+}
+
+/// 扫描世界目录里所有有 region 数据的维度（与库 `available_dimensions` 同规则）。
+fn scan_dimensions(world_dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if world_dir.join("region").is_dir() {
+        out.push(DIM_OVERWORLD.to_string());
+    }
+    let dims_root = world_dir.join("dimensions");
+    if dims_root.is_dir() {
+        if let Ok(namespaces) = fs::read_dir(&dims_root) {
+            for ns in namespaces.flatten() {
+                if !ns.path().is_dir() {
+                    continue;
+                }
+                let Ok(ns_name) = ns.file_name().into_string() else {
+                    continue;
+                };
+                if let Ok(dims) = fs::read_dir(ns.path()) {
+                    for dim in dims.flatten() {
+                        if !dim.path().join("region").is_dir() {
+                            continue;
+                        }
+                        let Ok(dim_name) = dim.file_name().into_string() else {
+                            continue;
+                        };
+                        out.push(format!("{ns_name}:{dim_name}"));
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 维度 id → 展示名。标准维度给中文，自定义维度退回 id 尾段。
+fn dimension_label(id: &str) -> String {
+    match id {
+        DIM_OVERWORLD => "主世界".to_string(),
+        DIM_NETHER => "下界".to_string(),
+        DIM_END => "末地".to_string(),
+        _ => id.rsplit(':').next().unwrap_or(id).to_string(),
+    }
 }
 
 /// region 目录里最新的 .mca 修改时间（秒）。世界玩过之后这个数会变，
@@ -149,23 +297,34 @@ fn region_stamp(dir: &Path) -> u64 {
         })
         .filter_map(|entry| entry.metadata().ok()?.modified().ok())
         .filter_map(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|span| span.as_secs())
+        // 毫秒而不是秒：批量编辑写完立刻刷新，秒级精度会命中原先那一秒的旧瓦片。
+        .map(|span| span.as_millis() as u64)
         .max()
         .unwrap_or(0)
 }
 
-/// 缓存目录名：`<世界哈希>-<region mtime>`。同一世界的所有 zoom / 瓦片共用一层，
-/// 世界变了整目录换名字，旧目录留着也不会被误用。
-fn cache_key(version_id: &str, folder_name: &str, stamp: u64) -> String {
-    format!("{}-{stamp}", world_hash(version_id, folder_name))
+/// 缓存目录名：`<世界哈希>-<region mtime>`。维度不同、瓦片尺寸不同哈希就不同，
+/// 同一世界的所有 zoom / 瓦片共用一层，世界变了整目录换名字，旧目录留着也不会被误用。
+fn cache_key(version_id: &str, folder_name: &str, dimension: &str, stamp: u64) -> String {
+    format!(
+        "{}-{stamp}",
+        world_hash(version_id, folder_name, dimension)
+    )
 }
 
-/// `(版本 id + 存档目录)` 的短哈希。缓存目录名和地图会话 id 共用。
-fn world_hash(version_id: &str, folder_name: &str) -> String {
+/// `(版本 id + 存档目录 + 维度 + 瓦片尺寸)` 的短哈希。缓存目录名用它。
+///
+/// 瓦片尺寸掺进哈希：改 `TILE_PIXELS` 后旧缓存 key 全变，不会把旧尺寸的 PNG
+/// 当成新尺寸读出来拼错位。
+fn world_hash(version_id: &str, folder_name: &str, dimension: &str) -> String {
     let mut hasher = Sha1::new();
     hasher.update(version_id.as_bytes());
     hasher.update([0]);
     hasher.update(folder_name.as_bytes());
+    hasher.update([0]);
+    hasher.update(dimension.as_bytes());
+    hasher.update([0]);
+    hasher.update(TILE_PIXELS.to_le_bytes());
     hasher
         .finalize()
         .iter()
@@ -281,11 +440,20 @@ mod tests {
 
     #[test]
     fn cache_key_changes_with_world_and_mtime() {
-        let a = cache_key("1.20.1", "World", 100);
-        assert_eq!(a, cache_key("1.20.1", "World", 100));
-        assert_ne!(a, cache_key("1.20.1", "World", 101), "世界变了要换缓存");
-        assert_ne!(a, cache_key("1.21.1", "World", 100));
-        assert_ne!(a, cache_key("1.20.1", "World2", 100));
+        let a = cache_key("1.20.1", "World", DIM_OVERWORLD, 100);
+        assert_eq!(a, cache_key("1.20.1", "World", DIM_OVERWORLD, 100));
+        assert_ne!(
+            a,
+            cache_key("1.20.1", "World", DIM_OVERWORLD, 101),
+            "世界变了要换缓存"
+        );
+        assert_ne!(a, cache_key("1.21.1", "World", DIM_OVERWORLD, 100));
+        assert_ne!(a, cache_key("1.20.1", "World2", DIM_OVERWORLD, 100));
+        assert_ne!(
+            a,
+            cache_key("1.20.1", "World", DIM_NETHER, 100),
+            "维度变了要换缓存"
+        );
         assert!(a.ends_with("-100"));
     }
 
@@ -445,8 +613,9 @@ mod tests {
         write_world(&dir);
 
         let world = WorldMap::open(&dir).expect("最小世界要能打开");
-        // zoom 0、瓦片 (0,0) 覆盖方块 0..256，正好盖住 chunk (0,0)。
-        let pixels = render_tile(&world, 128, 128, TILE_PIXELS).expect("要能渲染");
+        // zoom 0、瓦片覆盖方块 0..TILE_PIXELS，正好盖住 chunk (0,0)。
+        let center = (TILE_PIXELS / 2) as i32;
+        let pixels = render_tile(&world, center, center, TILE_PIXELS).expect("要能渲染");
         let pixels = pixels.expect("整块石头不该是全透明");
         assert_eq!(pixels.len(), (TILE_PIXELS * TILE_PIXELS * 4) as usize);
 
@@ -477,8 +646,10 @@ mod tests {
         write_world(&dir);
 
         let world = WorldMap::open(&dir).expect("最小世界要能打开");
-        // zoom 1：渲染 512×512，再缩到 256×256。
-        let source = render_tile(&world, 256, 256, TILE_PIXELS << 1)
+        // zoom 1：渲染 (TILE_PIXELS<<1) 见方，再缩到 TILE_PIXELS 见方。
+        let side = TILE_PIXELS << 1;
+        let center = (side / 2) as i32;
+        let source = render_tile(&world, center, center, side)
             .expect("要能渲染")
             .expect("这块有区块");
         let scaled = downsample(&source, TILE_PIXELS << 1, TILE_PIXELS);

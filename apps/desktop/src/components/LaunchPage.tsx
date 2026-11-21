@@ -30,8 +30,10 @@ import {
 } from "@mui/material";
 import { invoke } from "@tauri-apps/api/core";
 import ArticleOutlinedIcon from "@mui/icons-material/ArticleOutlined";
+import ChevronRightOutlinedIcon from "@mui/icons-material/ChevronRight";
 import DeleteOutlinedIcon from "@mui/icons-material/DeleteOutlined";
 import EditOutlinedIcon from "@mui/icons-material/EditOutlined";
+import HistoryOutlinedIcon from "@mui/icons-material/HistoryOutlined";
 import StarRoundedIcon from "@mui/icons-material/StarRounded";
 import TuneOutlinedIcon from "@mui/icons-material/TuneOutlined";
 import {
@@ -56,6 +58,7 @@ import VersionIcon from "./VersionIcon";
 import AccountPage from "./AccountPage";
 import ContentManagerPage from "./version-managers/ContentManagerPage";
 import SaveManagerPage from "./version-managers/SaveManagerPage";
+import BackupManagerPage from "./BackupManagerPage";
 import LoginSidebar from "./LoginSidebar";
 import LogDialog from "./LogDialog";
 import Splitter from "./Splitter";
@@ -129,7 +132,7 @@ export default function LaunchPage() {
    * 不再用 85% 弹窗（`Dialog`），改成标题栏下铺满的页面，返回键交给标题栏。
    */
   const [subPage, setSubPage] = useState<
-    "accounts" | "settings" | VersionManagerKey | null
+    "accounts" | "settings" | "backups" | VersionManagerKey | null
   >(null);
   const [logOpen, setLogOpen] = useState(false);
   /** 删除版本的二次确认 */
@@ -206,7 +209,7 @@ export default function LaunchPage() {
 
   /** 进整页子页前先记住列表位置（退场 110ms 后旧节点就卸了） */
   const openSubPage = useCallback(
-    (page: "accounts" | "settings" | VersionManagerKey) => {
+    (page: "accounts" | "settings" | "backups" | VersionManagerKey) => {
       saveVersionsScroll();
       setSubPage(page);
     },
@@ -359,9 +362,11 @@ export default function LaunchPage() {
         ? `版本设置 · ${current.id}`
         : subPage === "saves" && current
           ? `存档管理 · ${current.id}`
-          : subPage && current && isContentKind(subPage)
-            ? `${contentConfig(subPage).title} · ${current.id}`
-            : null,
+          : subPage === "backups" && current
+            ? `备份 · ${current.id}`
+            : subPage && current && isContentKind(subPage)
+              ? `${contentConfig(subPage).title} · ${current.id}`
+              : null,
     () => setSubPage(null),
   );
 
@@ -808,6 +813,31 @@ export default function LaunchPage() {
                     starting={starting === current.id}
                   />
 
+                  {/* 备份放在最上面、独立一行：自动备份和回滚要一眼能找到 */}
+                  <Paper variant="outlined" sx={{ overflow: "hidden" }}>
+                    <ButtonBase
+                      onClick={() => openSubPage("backups")}
+                      aria-label={`打开 ${current.id} 的备份`}
+                      sx={{
+                        width: 1,
+                        px: 2,
+                        py: 1.25,
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 1.5,
+                        textAlign: "left",
+                      }}
+                    >
+                      <HistoryOutlinedIcon sx={{ fontSize: 21, color: "primary.main" }} />
+                      <Typography sx={{ flex: 1, fontSize: 13.5, fontWeight: 600 }}>
+                        备份
+                      </Typography>
+                      <ChevronRightOutlinedIcon
+                        sx={{ fontSize: 20, color: "text.secondary" }}
+                      />
+                    </ButtonBase>
+                  </Paper>
+
                   {current.description && (
                     <Typography
                       sx={{
@@ -986,6 +1016,9 @@ export default function LaunchPage() {
           }
           if (key === "saves" && current) {
             return <SaveManagerPage versionId={current.id} />;
+          }
+          if (key === "backups" && current) {
+            return <BackupManagerPage versionId={current.id} />;
           }
           if (isContentKind(key) && current) {
             return <ContentManagerPage versionId={current.id} kind={key} />;

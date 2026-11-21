@@ -81,7 +81,7 @@ export default function SaveManagerPage(props: { versionId: string }) {
    * 当前在哪一层：列表 → 详情 → 整页地图。
    * 只用一个变量管三层，`selected` 留到退场结束，旧页面才有东西可渲染。
    */
-  const [page, setPage] = useState<"list" | "detail" | "map">("list");
+  const [page, setPage] = useState<"list" | "detail" | "map" | "edit">("list");
 
   const rootRef = useRef<HTMLDivElement>(null);
   const played = useRef(false);
@@ -167,8 +167,10 @@ export default function SaveManagerPage(props: { versionId: string }) {
       ? selected.name
       : page === "map" && selected
         ? `${selected.name} · 地图`
-        : null,
-    () => setPage((current) => (current === "map" ? "detail" : "list")),
+        : page === "edit" && selected
+          ? `${selected.name} · 编辑地图`
+          : null,
+    () => setPage((current) => (current === "map" || current === "edit" ? "detail" : "list")),
   );
 
   const locked = Boolean(data?.running);
@@ -415,7 +417,18 @@ export default function SaveManagerPage(props: { versionId: string }) {
       render={(key) => {
         if (!selected) return list;
         if (key === "map") {
-          return <SaveMapPage versionId={versionId} item={selected} />;
+          return <SaveMapPage versionId={versionId} item={selected} running={locked} />;
+        }
+        if (key === "edit") {
+          return (
+            <SaveMapPage
+              versionId={versionId}
+              item={selected}
+              editable
+              running={locked}
+              onExit={() => setPage("detail")}
+            />
+          );
         }
         if (key === "detail") {
           return (
@@ -423,6 +436,7 @@ export default function SaveManagerPage(props: { versionId: string }) {
               versionId={versionId}
               item={selected}
               onOpenMap={() => setPage("map")}
+              onOpenEditMap={() => setPage("edit")}
               onDeleted={handleDeleted}
             />
           );

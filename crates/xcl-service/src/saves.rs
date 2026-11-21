@@ -17,6 +17,10 @@ use flate2::read::GzDecoder;
 use serde::Serialize;
 use xcl_core::AppError;
 
+use crate::nbt::{
+    Nbt, NbtResult, TAG_BYTE, TAG_COMPOUND, TAG_DOUBLE, TAG_END, TAG_FLOAT, TAG_INT, TAG_LIST,
+    TAG_LONG, TAG_STRING,
+};
 use crate::storage::dir_size;
 use crate::AppState;
 
@@ -24,20 +28,6 @@ use crate::AppState;
 const MAX_LEVEL_BYTES: u64 = 8 * 1024 * 1024;
 /// 世界封面 `icon.png` 上限。Minecraft 自己写的是 64×64，远小于这个值。
 const MAX_ICON_BYTES: u64 = 256 * 1024;
-
-const TAG_END: u8 = 0;
-const TAG_BYTE: u8 = 1;
-const TAG_SHORT: u8 = 2;
-const TAG_INT: u8 = 3;
-const TAG_LONG: u8 = 4;
-const TAG_FLOAT: u8 = 5;
-const TAG_DOUBLE: u8 = 6;
-const TAG_BYTE_ARRAY: u8 = 7;
-const TAG_STRING: u8 = 8;
-const TAG_LIST: u8 = 9;
-const TAG_COMPOUND: u8 = 10;
-const TAG_INT_ARRAY: u8 = 11;
-const TAG_LONG_ARRAY: u8 = 12;
 
 /// 列表里的一条存档。
 #[derive(Debug, Clone, Serialize)]
@@ -348,6 +338,91 @@ fn parse_level(bytes: &[u8]) -> Option<LevelInfo> {
     info.name.is_some().then_some(info)
 }
 
+/// 读单人存档的玩家当前位置（`Data.Player.Pos` 的 x/z）。没有玩家数据时返回 None。
+///
+/// 玩家数据不在 `entities/` 目录里（那是多人/服务器才有的），单人存档里它
+/// 躺在 level.dat 的 `Player` compound 下。
+pub(crate) fn player_pos(world_dir: &Path) -> Option<(f64, f64)> {
+    let path = world_dir.join("level.dat");
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_LEVEL_BYTES {
+        return None;
+    }
+    let file = fs::File::open(&path).ok()?;
+    let mut buf = Vec::new();
+    GzDecoder::new(file)
+        .take(MAX_LEVEL_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    parse_player_pos(&buf)
+}
+
+fn parse_player_pos(bytes: &[u8]) -> Option<(f64, f64)> {
+    let mut nbt = Nbt::new(bytes);
+    if nbt.u8().ok()? != TAG_COMPOUND {
+        return None;
+    }
+    nbt.skip_string().ok()?;
+    loop {
+        let tag = nbt.u8().ok()?;
+        if tag == TAG_END {
+            return None;
+        }
+        let name = nbt.string().ok()?;
+        if tag == TAG_COMPOUND && name == "Data" {
+            return read_data_player(&mut nbt);
+        }
+        nbt.skip_payload(tag).ok()?;
+    }
+}
+
+fn read_data_player(nbt: &mut Nbt) -> Option<(f64, f64)> {
+    loop {
+        let tag = nbt.u8().ok()?;
+        if tag == TAG_END {
+            return None;
+        }
+        let name = nbt.string().ok()?;
+        if tag == TAG_COMPOUND && name == "Player" {
+            return read_player_compound(nbt);
+        }
+        nbt.skip_payload(tag).ok()?;
+    }
+}
+
+fn read_player_compound(nbt: &mut Nbt) -> Option<(f64, f64)> {
+    let mut result = None;
+    loop {
+        let tag = nbt.u8().ok()?;
+        if tag == TAG_END {
+            break;
+        }
+        let name = nbt.string().ok()?;
+        if tag == TAG_LIST && name == "Pos" {
+            result = read_f64_xyz(nbt);
+        } else {
+            nbt.skip_payload(tag).ok()?;
+        }
+    }
+    result
+}
+
+/// 读 `[x, y, z]` 的 double 列表，返回 (x, z)。
+fn read_f64_xyz(nbt: &mut Nbt) -> Option<(f64, f64)> {
+    let element = nbt.u8().ok()?;
+    let len = nbt.i32().ok()?;
+    if element != TAG_DOUBLE || len < 3 {
+        return None;
+    }
+    let x = nbt.f64().ok()?;
+    let _y = nbt.f64().ok()?;
+    let z = nbt.f64().ok()?;
+    for _ in 3..len {
+        nbt.f64().ok()?;
+    }
+    Some((x, z))
+}
+
 fn read_data(nbt: &mut Nbt, info: &mut LevelInfo) -> NbtResult<()> {
     loop {
         let tag = nbt.u8()?;
@@ -438,154 +513,12 @@ fn read_version(nbt: &mut Nbt, info: &mut LevelInfo) -> NbtResult<()> {
     }
 }
 
-type NbtResult<T> = Result<T, ()>;
-
-/// 顺序读大端 NBT 的最小实现。没有 AST，边读边取，过长的内容按长度跳过。
-struct Nbt<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Nbt<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    fn take(&mut self, len: usize) -> NbtResult<&'a [u8]> {
-        let end = self.pos.checked_add(len).ok_or(())?;
-        if end > self.buf.len() {
-            return Err(());
-        }
-        let slice = &self.buf[self.pos..end];
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn u8(&mut self) -> NbtResult<u8> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn i16(&mut self) -> NbtResult<i16> {
-        Ok(i16::from_be_bytes(self.take(2)?.try_into().map_err(|_| ())?))
-    }
-
-    fn i32(&mut self) -> NbtResult<i32> {
-        Ok(i32::from_be_bytes(self.take(4)?.try_into().map_err(|_| ())?))
-    }
-
-    fn i64(&mut self) -> NbtResult<i64> {
-        Ok(i64::from_be_bytes(self.take(8)?.try_into().map_err(|_| ())?))
-    }
-
-    fn f32(&mut self) -> NbtResult<f32> {
-        Ok(f32::from_be_bytes(self.take(4)?.try_into().map_err(|_| ())?))
-    }
-
-    fn f64(&mut self) -> NbtResult<f64> {
-        Ok(f64::from_be_bytes(self.take(8)?.try_into().map_err(|_| ())?))
-    }
-
-    fn string(&mut self) -> NbtResult<String> {
-        let len = self.i16()?;
-        if len < 0 {
-            return Err(());
-        }
-        Ok(decode_mutf8(self.take(len as usize)?))
-    }
-
-    fn skip_string(&mut self) -> NbtResult<()> {
-        let len = self.i16()?;
-        if len < 0 {
-            return Err(());
-        }
-        self.take(len as usize).map(|_| ())
-    }
-
-    /// 整段跳过一个 tag 的 payload。数组和列表只按声明的长度前进，不读内容。
-    fn skip_payload(&mut self, tag: u8) -> NbtResult<()> {
-        match tag {
-            TAG_BYTE => self.take(1).map(|_| ()),
-            TAG_SHORT => self.take(2).map(|_| ()),
-            TAG_INT | TAG_FLOAT => self.take(4).map(|_| ()),
-            TAG_LONG | TAG_DOUBLE => self.take(8).map(|_| ()),
-            TAG_BYTE_ARRAY => {
-                let len = array_len(self.i32()?)?;
-                self.take(len).map(|_| ())
-            }
-            TAG_STRING => self.skip_string(),
-            TAG_LIST => {
-                let element = self.u8()?;
-                let len = self.i32()?;
-                if len < 0 {
-                    return Err(());
-                }
-                for _ in 0..len {
-                    self.skip_payload(element)?;
-                }
-                Ok(())
-            }
-            TAG_COMPOUND => loop {
-                let inner = self.u8()?;
-                if inner == TAG_END {
-                    return Ok(());
-                }
-                self.skip_string()?;
-                self.skip_payload(inner)?;
-            },
-            TAG_INT_ARRAY => {
-                let len = array_len(self.i32()?)?;
-                self.take(len.checked_mul(4).ok_or(())?).map(|_| ())
-            }
-            TAG_LONG_ARRAY => {
-                let len = array_len(self.i32()?)?;
-                self.take(len.checked_mul(8).ok_or(())?).map(|_| ())
-            }
-            _ => Err(()),
-        }
-    }
-}
-
-fn array_len(len: i32) -> NbtResult<usize> {
-    if len < 0 {
-        return Err(());
-    }
-    Ok(len as usize)
-}
-
-/// Minecraft 的字符串是「修改过的 UTF-8」：`\0` 写成 `C0 80`，
-/// 增补平面字符（emoji）按代理对分别编码，在标准 UTF-8 里属于非法序列。
-/// 先按标准 UTF-8 解，失败再按 UTF-16 单元重组 —— 绝大多数世界名走第一条路。
-fn decode_mutf8(bytes: &[u8]) -> String {
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return text.to_string();
-    }
-    let mut units = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        let (unit, step) = match byte {
-            0x00..=0x7F => (byte as u16, 1),
-            0xC0..=0xDF if index + 1 < bytes.len() => (
-                (((byte as u16) & 0x1F) << 6) | (bytes[index + 1] as u16 & 0x3F),
-                2,
-            ),
-            0xE0..=0xEF if index + 2 < bytes.len() => (
-                (((byte as u16) & 0x0F) << 12)
-                    | ((bytes[index + 1] as u16 & 0x3F) << 6)
-                    | (bytes[index + 2] as u16 & 0x3F),
-                3,
-            ),
-            _ => (0xFFFD, 1),
-        };
-        units.push(unit);
-        index += step;
-    }
-    String::from_utf16_lossy(&units)
-}
+// NBT 解析器已抽到 `crate::nbt`，本模块通过顶部的 `use crate::nbt::*` 复用。
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nbt::{decode_mutf8, TAG_INT_ARRAY};
 
     /// 拼一份只含 `Data.LevelName` / `Data.GameType` 的最小 level.dat。
     fn minimal_level(name: &str, game_type: i32) -> Vec<u8> {
@@ -746,5 +679,31 @@ mod tests {
             assert!(safe_save_dir(root, bad).is_err(), "{bad} 应被拒绝");
         }
         assert!(safe_save_dir(root, "我的世界").is_ok());
+    }
+
+    /// 单人存档的玩家位置躺在 level.dat 的 `Data.Player.Pos` 里。
+    #[test]
+    fn reads_player_pos_from_level_dat() {
+        // root { Data { Player { Pos: [10.5, 64.0, -20.25] } } }
+        let mut buf = vec![TAG_COMPOUND, 0, 0];
+        buf.push(TAG_COMPOUND);
+        buf.extend([0, 4]);
+        buf.extend(b"Data");
+        buf.push(TAG_COMPOUND);
+        buf.extend([0, 6]);
+        buf.extend(b"Player");
+        buf.push(TAG_LIST);
+        buf.extend([0, 3]);
+        buf.extend(b"Pos");
+        buf.push(TAG_DOUBLE);
+        buf.extend(3i32.to_be_bytes());
+        buf.extend(10.5f64.to_be_bytes());
+        buf.extend(64.0f64.to_be_bytes());
+        buf.extend((-20.25f64).to_be_bytes());
+        buf.push(TAG_END); // Player
+        buf.push(TAG_END); // Data
+        buf.push(TAG_END); // root
+
+        assert_eq!(parse_player_pos(&buf), Some((10.5, -20.25)));
     }
 }

@@ -2,7 +2,7 @@
  * 跨组件共享的数据形状。
  *
  * 这些类型是 Rust 侧视图模型的镜像（字段名与 `#[serde(rename_all = "camelCase")]`
- * 对齐），所以只在一处定义 —— 之前散在各个组件里，改后端一个字段要翻三个文件。
+ * 一致），所以只在一处定义 —— 之前散在各个组件里，改后端一个字段要翻三个文件。
  */
 
 // ---------- 下载任务（对应 xcl-service::download::TaskView） ----------
@@ -464,9 +464,9 @@ export type SaveListView = {
   totalBytes: number;
 };
 
-// ---------- 存档地图瓦片（对应 xcl-service::map） ----------
+// ---------- 存档地图（对应 xcl-service::map） ----------
 
-/** 一张 256×256 的地图瓦片。前端拼成可拖动缩放的地图。 */
+/** 一张 128×128 的地图瓦片。前端拼成可拖动缩放的地图。 */
 export type MapTile = {
   /** `data:image/png;base64,...`；`empty` 时是空串 */
   dataUrl: string;
@@ -474,6 +474,170 @@ export type MapTile = {
   empty: boolean;
   /** 直接来自磁盘缓存 */
   cached: boolean;
+};
+
+/** 一个可以切过去看的维度（对应 `MapDimension`）。 */
+export type MapDimension = {
+  /** namespaced id，如 `minecraft:the_nether` */
+  id: string;
+  /** 展示名：主世界 / 下界 / 末地 */
+  label: string;
+};
+
+// ---------- 存档地图实体（对应 xcl-service::entities） ----------
+
+/** 实体类别，决定色点颜色。 */
+export type EntityKind = "hostile" | "passive" | "neutral" | "player";
+
+/** 地图上标记的一个生物 / 玩家。 */
+export type MapEntity = {
+  /** 实体 id，如 `minecraft:zombie` */
+  id: string;
+  /** 中文名，如「僵尸」 */
+  label: string;
+  /** 世界坐标（方块） */
+  x: number;
+  z: number;
+  kind: EntityKind;
+};
+
+// ---------- 建筑蓝图（对应 xcl-service::blueprint） ----------
+
+/** 一个解析好的蓝图（.litematic）。 */
+export type Blueprint = {
+  name: string;
+  author: string | null;
+  /** 包围盒（宽 x 高 x 长，方块数） */
+  size: [number, number, number];
+  /** 非空气方块列表 */
+  blocks: BlueprintBlock[];
+  blockCount: number;
+};
+
+/** 蓝图里的一个非空气方块。 */
+export type BlueprintBlock = {
+  x: number;
+  y: number;
+  z: number;
+  /** 形如 `minecraft:oak_log[axis=y]` */
+  state: string;
+};
+
+/** 蓝图写回存档的结果（对应 xcl-service::paste）。 */
+export type PasteStats = {
+  blocksWritten: number;
+  chunksWritten: number;
+  /** 写前自动备份的编号；自动备份关闭时为 null */
+  backupId: string | null;
+};
+
+// ---------- 存档地形（对应 xcl-service::terrain） ----------
+
+/** 地表壳里的一个方块，坐标是世界坐标。 */
+export type TerrainBlock = {
+  x: number;
+  y: number;
+  z: number;
+  /** 形如 `minecraft:grass_block[snowy=false]` */
+  state: string;
+};
+
+/** 一个 chunk 的地表壳。`empty` = 这个 chunk 还没生成。 */
+export type TerrainChunk = {
+  cx: number;
+  cz: number;
+  blocks: TerrainBlock[];
+  empty: boolean;
+};
+
+// ---------- 方块贴图（对应 xcl-service::block_textures） ----------
+
+/** 方块清单里的一项：注册名 + 中文名。 */
+export type BlockEntry = {
+  /** 纯方块名，如 `oak_log` */
+  name: string;
+  /** 中文名，如「橡木原木」 */
+  label: string;
+};
+
+/** 从本地客户端 jar 读出来的方块贴图 + 中文名。贴图是 data URL。 */
+export type BlockTexture = {
+  /** 纯方块名，如 `oak_log`（不含命名空间和属性） */
+  name: string;
+  /** 中文名，取不到时等于 `name` */
+  label: string;
+  top: string | null;
+  side: string | null;
+  bottom: string | null;
+};
+
+// ---------- 地形批量编辑（对应 xcl-service::edit） ----------
+
+/** 批量填充 / 铲除的结果。 */
+export type FillStats = {
+  blocksWritten: number;
+  chunksWritten: number;
+  /** 范围内还没生成、被跳过的 chunk 数 */
+  chunksSkipped: number;
+  /** 写前自动备份的编号；自动备份关闭时为 null */
+  backupId: string | null;
+};
+
+// ---------- 存档备份（对应 xcl-service::backups） ----------
+
+export type BackupScope = "full" | "map" | "regions";
+
+export type BackupReason =
+  | "manual"
+  | "paste"
+  | "terrain"
+  | "restore"
+  | "timed"
+  | "exit"
+  | "catchUp";
+
+export type SaveBackupView = {
+  id: string;
+  createdAtMs: number;
+  saveFolder: string;
+  saveName: string;
+  scope: BackupScope;
+  reason: BackupReason;
+  note: string;
+  /** 对应存档目录还在不在；不在就不能恢复 */
+  saveExists: boolean;
+};
+
+export type BackupResult = {
+  id: string;
+  createdAtMs: number;
+};
+
+/** 手动备份进度（按输入字节）。 */
+export type BackupProgress = {
+  jobId: string;
+  doneBytes: number;
+  totalBytes: number;
+};
+
+export type RestoreResult = {
+  backupId: string;
+  filesWritten: number;
+};
+
+export type BackupSettings = {
+  /** 写蓝图 / 编辑地形前先备份 */
+  autoEnabled: boolean;
+  /** 退出游戏后备份 */
+  backupOnExit: boolean;
+  /** 定时备份间隔（分钟，0 = 关闭） */
+  timedMinutes: number;
+  /** 每个世界保留最近多少份自动备份 */
+  keepAuto: number;
+  /** 恢复前再备份当前状态 */
+  backupBeforeRestore: boolean;
+  /** 手动 / 定时备份的默认范围 */
+  defaultScope: BackupScope;
 };
 
 // ---------- 本地内容（对应 xcl-service::content） ----------

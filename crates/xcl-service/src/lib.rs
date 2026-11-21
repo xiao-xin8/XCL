@@ -19,6 +19,8 @@
 
 pub mod auth;
 pub mod background;
+pub mod backups;
+pub mod blueprint;
 pub mod cache;
 pub mod config;
 pub mod connect;
@@ -28,7 +30,10 @@ pub mod connect_job;
 pub mod connect_node;
 pub mod connect_session;
 pub mod content;
+pub mod block_textures;
 pub mod download;
+pub mod edit;
+pub mod entities;
 pub mod favorites;
 pub mod folders;
 pub mod install;
@@ -37,13 +42,16 @@ pub mod java_runtime;
 pub mod launch;
 pub mod loader;
 mod forgelike_install;
+mod nbt;
 pub mod local;
 pub mod map;
 pub mod memory;
 pub mod modpack;
+pub mod paste;
 pub mod paths;
 pub mod resources;
 pub mod saves;
+pub mod terrain;
 pub mod skin;
 pub mod speed;
 pub mod storage;
@@ -124,6 +132,12 @@ pub struct AppState {
     ///
     /// 内部自带 `Mutex`，所以这里不需要 `RwLock` 包裹。
     update: update::UpdateState,
+    /// 地图页复用的 WorldMap（按「存档 × 维度」缓存）。`None` = 还没打开过。
+    ///
+    /// 只有地图页在用它；换个存档或切维度时 `MapCache` 会自己重建并替换。
+    /// `WorldMap` 内部有 2048 chunk 的 LRU 缓存，常驻是为了跨瓦片共享，
+    /// 不主动释放 —— 离开地图页后它仍在内存里，等下次打开时按 key 覆盖。
+    map_cache: Mutex<Option<map::MapCache>>,
 }
 
 impl AppState {
@@ -173,6 +187,7 @@ impl AppState {
             msa_refresh_lock: tokio::sync::Mutex::new(()),
             probe: Mutex::new(None),
             update,
+            map_cache: Mutex::new(None),
         })
     }
 
@@ -211,6 +226,7 @@ impl AppState {
                     msa_refresh_lock: tokio::sync::Mutex::new(()),
                     probe: Mutex::new(None),
                     update,
+                    map_cache: Mutex::new(None),
                 }
             }
         }
@@ -245,6 +261,15 @@ impl AppState {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// 存档被写过（贴蓝图 / 批量编辑）之后调用：把复用的 WorldMap 扔掉。
+    ///
+    /// `WorldMap` 内部有 2048 chunk 的 LRU，存的是打开时的区块数据。不清掉的话
+    /// 地图会继续用内存里的旧 chunk 渲染，画面停在改之前。
+    pub(crate) fn invalidate_map_cache(&self) {
+        let mut slot = self.map_cache.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = None;
     }
 
     // ---------- 源策略 ----------

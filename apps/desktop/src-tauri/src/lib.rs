@@ -127,6 +127,8 @@ pub fn run() {
             }
             // 存成 Arc：下载任务要在后台存活，命令结束后仍需持有状态
             let prefetch_state = Arc::clone(&state);
+            // 启动备份检查：上次关闭启动器时错过的退出 / 定时备份在这里补。
+            prefetch_state.start_backup_scheduler();
             app.manage(state);
 
             // 启动时就检查登录组件：有就不管，没有就在后台静默下载。
@@ -241,8 +243,28 @@ pub fn run() {
             commands::update_apply,
             commands::save_list,
             commands::save_map_tile,
+            commands::save_map_dimensions,
+            commands::save_map_entities,
+            commands::save_map_player_pos,
+            commands::save_map_heights,
+            commands::save_map_terrain,
+            commands::save_block_catalog,
+            commands::save_edit_fill,
+            commands::save_block_textures,
+            commands::blueprint_load,
+            commands::blueprint_pick,
+            commands::blueprint_paste,
             commands::save_open_folder,
             commands::save_delete,
+            commands::save_backup_list,
+            commands::save_backup_create,
+            commands::save_backup_restore,
+            commands::save_backup_delete,
+            commands::save_backup_settings_get,
+            commands::save_backup_settings_set,
+            commands::save_backup_clear,
+            commands::save_backup_prune,
+            commands::save_backup_open_dir,
             commands::content_list,
             commands::content_toggle,
             commands::content_delete,
@@ -255,7 +277,7 @@ pub fn run() {
             // 托盘常驻时「最后一个窗口关了」不等于「该退出了」——
             // 那个窗口是我们主动销毁的，托盘图标还等着把界面叫回来。
             tauri::RunEvent::ExitRequested { api, code, .. } => {
-                // code 非空表示有人明确要求退出（托盘菜单的「退出」），必须放行
+                // code 非空表示明确请求退出（托盘菜单的「退出」），必须放行
                 if code.is_none() && stays_in_background(app_handle) {
                     api.prevent_exit();
                 }

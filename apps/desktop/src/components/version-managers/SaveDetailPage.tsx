@@ -4,12 +4,14 @@ import {
   Button,
   ButtonBase,
   Chip,
+  Divider,
   Paper,
   Stack,
   Typography,
   alpha,
 } from "@mui/material";
 import ChevronRightOutlinedIcon from "@mui/icons-material/ChevronRightOutlined";
+import EditOutlinedIcon from "@mui/icons-material/EditOutlined";
 import MapOutlinedIcon from "@mui/icons-material/MapOutlined";
 import { invoke } from "@tauri-apps/api/core";
 import { copyText } from "../../lib/clipboard";
@@ -37,10 +39,12 @@ export default function SaveDetailPage(props: {
   item: SaveView;
   /** 点地图预览卡：进整页地图 */
   onOpenMap: () => void;
+  /** 点编辑地图入口：进编辑态地图（导入蓝图、摆放建筑） */
+  onOpenEditMap: () => void;
   /** 删除成功：父组件换掉整张表并关掉详情 */
   onDeleted: (next: SaveListView) => void;
 }) {
-  const { versionId, item, onOpenMap, onDeleted } = props;
+  const { versionId, item, onOpenMap, onOpenEditMap, onDeleted } = props;
   const toast = useToast();
 
   const [confirming, setConfirming] = useState(false);
@@ -220,6 +224,41 @@ export default function SaveDetailPage(props: {
               <Typography sx={{ fontSize: 13.5, fontWeight: 600 }}>地图</Typography>
               <Typography sx={{ fontSize: 11.5, color: "text.secondary", mt: 0.25 }}>
                 拖动平移、滚轮缩放，按需渲染
+              </Typography>
+            </Box>
+            <ChevronRightOutlinedIcon sx={{ fontSize: 20, color: "text.secondary" }} />
+          </ButtonBase>
+          <Divider />
+          <ButtonBase
+            onClick={onOpenEditMap}
+            aria-label={`编辑 ${item.name} 的地图`}
+            sx={{
+              width: 1,
+              px: 2,
+              py: 1.5,
+              display: "flex",
+              alignItems: "center",
+              gap: 1.5,
+              textAlign: "left",
+            }}
+          >
+            <EditOutlinedIcon sx={{ fontSize: 21, color: "text.secondary" }} />
+            <Box sx={{ flex: 1, minWidth: 0 }}>
+              <Stack direction="row" spacing={0.75} sx={{ alignItems: "center" }}>
+                <Typography sx={{ fontSize: 13.5, fontWeight: 600 }}>编辑地图</Typography>
+                <Chip
+                  size="small"
+                  label="Beta"
+                  sx={{
+                    height: 18,
+                    fontSize: 10,
+                    fontWeight: 600,
+                    bgcolor: (t) => alpha(t.palette.primary.main, 0.22),
+                  }}
+                />
+              </Stack>
+              <Typography sx={{ fontSize: 11.5, color: "text.secondary", mt: 0.25 }}>
+                导入建筑蓝图，把建筑摆进这个世界
               </Typography>
             </Box>
             <ChevronRightOutlinedIcon sx={{ fontSize: 20, color: "text.secondary" }} />

@@ -29,6 +29,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 zip.workspace = true
 flate2.workspace = true
+fastnbt.workspace = true
 conic-worldmap.workspace = true
 png.workspace = true
 sysinfo.workspace = true
