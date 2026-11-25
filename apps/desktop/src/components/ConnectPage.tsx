@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Box, Button, Stack, Typography } from "@mui/material";
+import { Box } from "@mui/material";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { toAppError, type AppError } from "../lib/types";
@@ -9,12 +9,11 @@ import ConnectLoginDialog, {
 } from "./ConnectLoginDialog";
 import ErrorState from "./ErrorState";
 import Loading from "./Loading";
-import { BUTTON_SX } from "../lib/buttons";
 import { useConfig } from "../lib/config";
 import { useRegisterNestedPage } from "../lib/nestedNav";
 import PageTransition from "../motion/PageTransition";
 import { playEnter } from "../motion/pageMotion";
-import SettingGroup from "./settings/SettingGroup";
+import LoginCard from "./LoginCard";
 import { EntryCards } from "./connect/EntryCards";
 import { ModuleCard } from "./connect/ModuleCard";
 import { SessionCard } from "./connect/SessionCard";
@@ -280,36 +279,10 @@ export default function ConnectPage() {
           "& > *": { flexShrink: 0 },
         }}
       >
-        <SettingGroup
-          title="登录账号"
-          desc="登录之后才能创建和加入房间，好友也得有账号才连得进来。"
-        >
-          <Box sx={{ px: 2, py: 1.5 }}>
-            <Typography sx={{ fontSize: 13, color: "text.secondary", lineHeight: 1.7 }}>
-              这是{" "}
-              <Box component="span" sx={{ fontWeight: 600, color: "text.primary" }}>
-                XCL 自己的账号
-              </Box>
-              ，只用来连联机节点 —— 和 Minecraft 账号无关，离线、正版、第三方登录都不影响这里。
-            </Typography>
-            <Stack direction="row" sx={{ gap: 1, mt: 1.5 }}>
-              <Button
-                variant="contained"
-                sx={{ ...BUTTON_SX, flex: 1 }}
-                onClick={() => setAuthMode("login")}
-              >
-                登录
-              </Button>
-              <Button
-                variant="outlined"
-                sx={{ ...BUTTON_SX, flex: 1 }}
-                onClick={() => setAuthMode("register")}
-              >
-                注册
-              </Button>
-            </Stack>
-          </Box>
-        </SettingGroup>
+        <LoginCard
+          onLogin={() => setAuthMode("login")}
+          onRegister={() => setAuthMode("register")}
+        />
 
         <ConnectLoginDialog
           open={authMode !== null}

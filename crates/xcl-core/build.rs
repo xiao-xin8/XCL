@@ -34,11 +34,15 @@ fn main() {
          pub const CONNECT_MANIFEST: &str = {connect:?};\n\
          pub const ACCOUNT_SERVER: &str = {account:?};\n\
          pub const UPDATE_MANIFEST: &str = {update:?};\n\
+         pub const SITE_GAME: &str = {site_game:?};\n\
+         pub const SITE_HOME: &str = {site_home:?};\n\
          pub const MSA_CLIENT_ID: &str = {msa:?};\n",
         relay = pick(doc.as_ref(), "connect", "relay"),
         connect = pick(doc.as_ref(), "connect", "manifestUrl"),
         account = pick(doc.as_ref(), "connect", "accountServer"),
         update = pick(doc.as_ref(), "update", "manifestUrl"),
+        site_game = pick(doc.as_ref(), "site", "game"),
+        site_home = pick(doc.as_ref(), "site", "home"),
         msa = pick(doc.as_ref(), "msa", "clientId"),
     );
 

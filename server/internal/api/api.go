@@ -6,6 +6,7 @@ package api
 
 import (
 	"crypto/ed25519"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,12 +14,14 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/xin-craft/xcl-server/internal/auth"
 	"github.com/xin-craft/xcl-server/internal/captcha"
 	"github.com/xin-craft/xcl-server/internal/limit"
+	"github.com/xin-craft/xcl-server/internal/mail"
 	"github.com/xin-craft/xcl-server/internal/store"
 )
 
@@ -28,12 +31,37 @@ type Config struct {
 	SignKey ed25519.PrivateKey
 	// TokenTTL 是登录态有效期。默认 30 天。
 	TokenTTL time.Duration
+	// YggTokenTTL 是 MC 外置登录（Yggdrasil）访问令牌的有效期，0 = 默认 7 天。
+	YggTokenTTL time.Duration
+	// YggBaseURL 是外置登录的对外地址（如 https://mcauth.example.com）。
+	// 留空则按请求的 Host 与 X-Forwarded-Proto 推导。
+	YggBaseURL string
+	// StateDir 是数据目录，签名私钥存在这里。为空时不落盘（仅测试用）。
+	StateDir string
+	// SkinDir 是皮肤/披风的存储目录，留空则用 StateDir/skins。
+	SkinDir string
+	// InternalSecret 是服务器侧（官网后端）调内部接口用的共享密钥。
+	// 为空时内部接口整个不可用 —— 宁可不可用，也不要「忘了配 = 谁都能改名」。
+	InternalSecret string
+	// CORSOrigins 是允许跨域直连的来源白名单（如 https://site.example.com）。
+	// 不用 "*"：我们允许带凭据，浏览器的规则不允许通配。
+	CORSOrigins []string
 	// TrustForwarded 为 true 时用 CF-Connecting-IP / X-Forwarded-For 判断来源 IP。
 	// 只有前面确实挂了可信反代才开，否则来源 IP 可被随意伪造，限流即失效。
 	TrustForwarded bool
 
 	// PowSeed 是签发 PoW 挑战的对称密钥（可以和别处复用，但建议独立）。
 	PowSeed []byte
+	// BridgeSecret 是游戏服插件上报用的全局密钥（第三方服可用各自的 secret_hash）。
+	BridgeSecret string
+	// ResendKey / ResendFrom / SiteName：验证码邮件的发信配置。
+	// Key 或 From 为空时邮箱验证整体不可用 —— 注册接口会明确拒绝，
+	// 而不是「验证码没发出去却告诉玩家已发送」。
+	ResendKey  string
+	ResendFrom string
+	SiteName   string
+	// ResendEndpoint 只在测试里指到本地假服务；生产留空走官方地址。
+	ResendEndpoint string
 	// TurnstileSecret 非空表示启用 Cloudflare Turnstile。
 	TurnstileSecret string
 	// TurnstileSiteKey 只是转发给客户端渲染用，不是秘密。
@@ -78,10 +106,23 @@ type Server struct {
 	db        *store.Store
 	pow       *captcha.Pow
 	turnstile *captcha.Turnstile
+	mail      *mail.Sender
 
 	regLimiter   *limit.Limiter
 	loginLimiter *limit.Limiter
 	userLimiter  *limit.Limiter
+
+	// MC 外置登录（Yggdrasil）用。yggTTL 是访问令牌有效期，
+	// yggBase 非空时覆盖 meta 里的自引用地址（不填就按请求头推）。
+	yggTTL  time.Duration
+	yggBase string
+
+	// MC 皮肤属性的签名密钥。公钥出现在 meta 与 /minecraftservices/publickeys，
+	// 客户端靠它验证 textures 属性；没有它皮肤一律不显示。
+	signKey *rsa.PrivateKey
+	signPEM string
+	// skinDir 是皮肤文件根目录（内容寻址：<前两位>/<sha256>.png）。
+	skinDir string
 
 	started time.Time
 	log     *slog.Logger
@@ -123,16 +164,46 @@ func New(cfg Config, db *store.Store) *Server {
 		db:           db,
 		pow:          captcha.NewPow(cfg.PowSeed),
 		turnstile:    captcha.NewTurnstile(cfg.TurnstileSecret),
+		mail:         mail.NewWithEndpoint(cfg.ResendKey, cfg.ResendFrom, cfg.SiteName, cfg.ResendEndpoint),
 		regLimiter:   limit.New(time.Hour, cfg.RegisterPerHour).WithMaxKeys(50000),
 		loginLimiter: limit.New(time.Minute, cfg.LoginPerMinute).WithMaxKeys(50000),
 		userLimiter:  limit.New(time.Minute, cfg.LoginPerUserPerMinute).WithMaxKeys(20000),
 		started:      time.Now(),
 		log:          log,
 	}
+
+	s.yggTTL = cfg.YggTokenTTL
+	if s.yggTTL <= 0 {
+		s.yggTTL = yggTokenTTLDefault
+	}
+	s.yggBase = strings.TrimRight(strings.TrimSpace(cfg.YggBaseURL), "/")
+
+	// 皮肤签名密钥：没有就生成一把（写进数据目录，0600）。
+	// 失败不能静默：没有公钥等于皮肤永远不显示，而这种「不报错的不工作」最难查。
+	signKey, err := loadOrCreateSignKey(cfg.StateDir)
+	if err != nil {
+		panic("api: 无法准备皮肤签名密钥：" + err.Error())
+	}
+	s.signKey = signKey
+	if pemText, err := publicKeyPEM(signKey); err == nil {
+		s.signPEM = pemText
+	} else {
+		panic("api: 无法编码签名公钥：" + err.Error())
+	}
+
+	s.skinDir = strings.TrimSpace(cfg.SkinDir)
+	if s.skinDir == "" && cfg.StateDir != "" {
+		s.skinDir = filepath.Join(cfg.StateDir, "skins")
+	}
 	if s.turnstile.Enabled() {
 		log.Info("注册人机验证：Cloudflare Turnstile", "powFallback", cfg.AllowPowFallback)
 	} else {
 		log.Info("注册人机验证：自算工作量证明（未配置 Turnstile）")
+	}
+	if s.mail.Enabled() {
+		log.Info("邮箱验证码：已启用", "from", cfg.ResendFrom)
+	} else {
+		log.Warn("邮箱验证码：未配置发信密钥，注册接口会拒绝新账号")
 	}
 	return s
 }
@@ -154,20 +225,94 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/auth/refresh", s.handleRefresh)
 	mux.HandleFunc("POST /v1/auth/logout", s.handleLogout)
 	mux.HandleFunc("GET /v1/auth/me", s.handleMe)
-	return mux
+	mux.HandleFunc("POST /v1/auth/password", s.handleChangePassword)
+	// 邮箱验证码：注册前发、找回密码前发（两条路同一份实现）
+	mux.HandleFunc("POST /v1/auth/email/code", s.handleEmailCode)
+	mux.HandleFunc("POST /v1/auth/password/forgot", s.handlePasswordForgot)
+	mux.HandleFunc("POST /v1/auth/password/reset", s.handlePasswordReset)
+	// 用已登录的会话换 MC 外置登录令牌（启动器把 XCL 账号当游戏账号用）
+	mux.HandleFunc("POST /v1/auth/yggdrasil", s.handleIssueYgg)
+
+	// 账号外观：皮肤 / 披风 / 头像（客户端用，需登录）
+	mux.HandleFunc("GET /v1/account/appearance", s.handleAppearance)
+	mux.HandleFunc("POST /v1/account/skin", s.handleUploadSkin)
+	mux.HandleFunc("POST /v1/account/avatar", s.handleUploadAvatar)
+	// 素材库与已购（官网与启动器共用同一套，图片走 /mcapi/textures）
+	mux.HandleFunc("GET /v1/account/textures", s.handleTextures)
+	mux.HandleFunc("POST /v1/account/textures", s.handleUploadTexture)
+	mux.HandleFunc("POST /v1/account/textures/equip", s.handleEquipTexture)
+	mux.HandleFunc("GET /v1/account/skins", s.handleOwned("skin"))
+	mux.HandleFunc("POST /v1/account/skins/own", s.handleOwn("skin"))
+	mux.HandleFunc("GET /v1/account/capes", s.handleOwned("cape"))
+	mux.HandleFunc("POST /v1/account/capes/own", s.handleOwn("cape"))
+	// 账号维度的游戏服统计（官网角色页与启动器账号页共用，Bearer 鉴权）
+	mux.HandleFunc("GET /v1/account/server-stats", s.handleAccountServerStats)
+	// 后台：素材管理（读的是 xcld 的 textures，不再读 D1）
+	mux.HandleFunc("GET /v1/admin/textures", s.handleAdminTextures)
+	mux.HandleFunc("POST /v1/admin/textures/delete", s.handleAdminDeleteTexture)
+	// 积分 / 签到 / 兑换 / 背包
+	mux.HandleFunc("GET /v1/points", s.handlePoints)
+	mux.HandleFunc("POST /v1/points/checkin", s.handleCheckin)
+	mux.HandleFunc("GET /v1/points/ledger", s.handleLedger)
+	mux.HandleFunc("GET /v1/points/catalog", s.handleCatalog)
+	mux.HandleFunc("POST /v1/points/redeem", s.handleRedeem)
+	mux.HandleFunc("GET /v1/points/vault", s.handleVault)
+	mux.HandleFunc("GET /v1/points/tasks", s.handleTasks)
+	mux.HandleFunc("GET /v1/points/delivery-servers", s.handleDeliveryServers)
+	mux.HandleFunc("POST /v1/points/send-item", s.handleSendItem)
+	mux.HandleFunc("POST /v1/points/rename", s.handleRename)
+
+	// 游戏服插件上报（协议与官网 /api/bridge/* 一致，只换地址）
+	mux.HandleFunc("POST /v1/bridge/ingest", s.handleBridgeIngest)
+
+	// ---- MC 外置登录（Yggdrasil + authlib-injector）----
+	// 全部挂在 /mcapi/ 一层下面，不占根路径。对外基址形如
+	// https://account.example.com/mcapi（由 --ygg-base-url 配置）。
+	// 根路径是 authlib-injector 的发现入口，必须存在，否则客户端连「API 在哪」都不知道。
+	mux.HandleFunc("GET /mcapi/{$}", s.handleYggMeta)
+	mux.HandleFunc("GET /mcapi/minecraftservices/publickeys", s.handleYggPublicKeys)
+	mux.HandleFunc("GET /mcapi/textures/{prefix}/{name}", s.handleYggTexture)
+	mux.HandleFunc("POST /mcapi/authserver/authenticate", s.handleYggAuthenticate)
+	mux.HandleFunc("POST /mcapi/authserver/refresh", s.handleYggRefresh)
+	mux.HandleFunc("POST /mcapi/authserver/validate", s.handleYggValidate)
+	mux.HandleFunc("POST /mcapi/authserver/invalidate", s.handleYggInvalidate)
+	mux.HandleFunc("POST /mcapi/authserver/signout", s.handleYggSignout)
+	mux.HandleFunc("GET /mcapi/sessionserver/session/minecraft/profile/{uuid}", s.handleYggProfile)
+	mux.HandleFunc("POST /mcapi/sessionserver/session/minecraft/join", s.handleYggJoin)
+	mux.HandleFunc("GET /mcapi/sessionserver/session/minecraft/hasJoined", s.handleYggHasJoined)
+
+	// 内部接口：只给服务器侧调，密钥缺省时不可用
+	mux.HandleFunc("POST /v1/internal/rename", s.handleInternalRename)
+	// 邮箱验证码：官网不再自己发信，统一走这里（模板与限流只有一份）
+	mux.HandleFunc("POST /v1/internal/email/code", s.handleInternalEmailCode)
+	mux.HandleFunc("POST /v1/internal/email/verify", s.handleInternalEmailVerify)
+	mux.HandleFunc("POST /v1/internal/password/reset", s.handleInternalPasswordReset)
+	mux.HandleFunc("POST /v1/internal/register", s.handleInternalRegister)
+	mux.HandleFunc("POST /v1/internal/password", s.handleInternalPassword)
+	mux.HandleFunc("POST /v1/internal/skin", s.handleInternalSkin)
+	mux.HandleFunc("POST /v1/internal/avatar", s.handleInternalAvatar)
+	mux.HandleFunc("POST /v1/internal/user/ban", s.handleInternalBan)
+	mux.HandleFunc("POST /v1/internal/user/role", s.handleInternalRole)
+	mux.HandleFunc("POST /v1/internal/verify-token", s.handleInternalVerifyToken)
+
+	return s.withCORS(mux)
 }
 
 // ---------- 视图 ----------
 
 type userView struct {
-	ID        int64  `json:"id"`
+	ID int64 `json:"id"`
+	// UUID 是角色/账号的稳定标识：改名不变，网站与游戏侧都按它认人
+	UUID      string `json:"uuid"`
 	Username  string `json:"username"`
+	Email     string `json:"email"`
 	CreatedAt int64  `json:"createdAt"`
 	LastLogin int64  `json:"lastLoginAt"`
 }
 
 func viewOf(u store.User) userView {
-	return userView{ID: u.ID, Username: u.Username, CreatedAt: u.CreatedAt, LastLogin: u.LastLoginAt}
+	return userView{ID: u.ID, UUID: u.UUID, Username: u.Username, Email: u.Email,
+		CreatedAt: u.CreatedAt, LastLogin: u.LastLoginAt}
 }
 
 type sessionResponse struct {
@@ -195,6 +340,9 @@ type captchaProof struct {
 type registerRequest struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
+	// 邮箱是必填的：没有邮箱的账号找不回密码，等于一次性账号。
+	Email     string `json:"email"`
+	EmailCode string `json:"emailCode"`
 	// DeviceName 只是让账号在「登录设备」里认出自己，不参与鉴权。
 	DeviceName string       `json:"deviceName"`
 	Captcha    captchaProof `json:"captcha"`
@@ -230,6 +378,16 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
+	// 邮箱与验证码在本地先卡一遍：格式不对就别费力气算 PoW 了
+	email := normalizeEmail(req.Email)
+	if !emailShape.MatchString(email) || len(email) > 254 {
+		s.writeError(w, http.StatusBadRequest, "bad_email", "邮箱格式不对")
+		return
+	}
+	if strings.TrimSpace(req.EmailCode) == "" {
+		s.writeError(w, http.StatusBadRequest, "bad_code", "请先获取邮箱验证码")
+		return
+	}
 
 	// 全站日上限。放在人机验证之前：名额已经满了还让人算一遍 PoW，纯属浪费。
 	// 查库失败时不拦截 —— 宁可放过去一个注册，也别因为统计出错把注册全停掉。
@@ -245,6 +403,11 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 邮箱验证码放在人机验证之后：算不出题的人不值得占用验证码校验次数
+	if !s.verifyRegisterEmail(w, email, req.EmailCode, now) {
+		return
+	}
+
 	hash, err := auth.HashPassword(req.Password)
 	if err != nil {
 		s.log.Error("密码哈希失败", "err", err)
@@ -252,16 +415,23 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := s.db.CreateUser(username, hash, now)
+	user, err := s.db.CreateUserWithEmail(username, email, hash, now, true)
 	if errors.Is(err, store.ErrUsernameTaken) {
 		s.writeError(w, http.StatusConflict, "username_taken", "这个用户名已经有人用了")
 		return
 	}
 	if err != nil {
+		// 邮箱唯一索引撞车：并发注册同一个邮箱
+		if _, _, lookupErr := s.db.UserByEmail(email); lookupErr == nil {
+			s.writeError(w, http.StatusConflict, "email_taken", "这个邮箱已经注册过了")
+			return
+		}
 		s.log.Error("建账号失败", "err", err)
 		s.writeError(w, http.StatusInternalServerError, "server_error", "服务暂时不可用")
 		return
 	}
+	// 账号真的建出来了才作废验证码：重名失败时不用重新收信
+	_ = s.db.DeleteEmailCode(email, string(mail.PurposeRegister))
 
 	s.log.Info("注册", "user", user.Username, "id", user.ID, "ip", ip)
 	s.issueSession(w, user, req.DeviceName, ip)
@@ -296,6 +466,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	user, hash, err := s.db.UserByName(username)
+	if errors.Is(err, store.ErrNotFound) && strings.Contains(username, "@") {
+		// 官网老账号是拿邮箱登录的，迁移后仍要能用邮箱进
+		user, hash, err = s.db.UserByEmail(username)
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		// 统一回报「用户名或密码不对」，不告诉对方这个账号存不存在
 		s.writeError(w, http.StatusUnauthorized, "bad_credentials", auth.ErrBadCredentials.Error())
@@ -323,6 +497,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusForbidden, "banned", bannedMessage(user.BannedReason))
 		return
 	}
+
+	// 老哈希（迁移来的 bcrypt）在这次登录后换成 argon2id。
+	// 失败不影响本次登录：升级是顺手做的事，不该挡住登录。
+	s.upgradePasswordHash(user, hash, req.Password)
 
 	_ = s.db.TouchLogin(user.ID, now)
 	s.log.Info("登录", "user", user.Username, "id", user.ID, "ip", ip)
@@ -378,12 +556,27 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.writeJSON(w, http.StatusOK, userView{
-		ID:        user.ID,
-		Username:  user.Username,
-		CreatedAt: user.CreatedAt,
-		LastLogin: user.LastLoginAt,
-	})
+	s.writeJSON(w, http.StatusOK, viewOf(user))
+}
+
+// upgradePasswordHash 把旧格式（bcrypt）的密码哈希换成 argon2id。
+//
+// 只在「密码已经验证通过」之后调用 —— 此时明文密码就在手上，是唯一能重算的机会。
+// 任何失败都只记日志，不影响本次登录。
+func (s *Server) upgradePasswordHash(user store.User, currentHash, plain string) {
+	if !auth.NeedsRehash(currentHash) {
+		return
+	}
+	newHash, err := auth.HashPassword(plain)
+	if err != nil {
+		s.log.Warn("升级密码哈希失败", "user", user.ID, "err", err)
+		return
+	}
+	if err := s.db.SetPassword(user.ID, newHash); err != nil {
+		s.log.Warn("写回升级后的密码哈希失败", "user", user.ID, "err", err)
+		return
+	}
+	s.log.Info("密码哈希已升级为 argon2id", "user", user.ID)
 }
 
 // current 从 Authorization 头解析登录态，并确认会话与账号都还能用。

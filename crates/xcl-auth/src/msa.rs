@@ -140,8 +140,8 @@ impl MsaClient {
         let client_id = client_id.trim();
         if client_id.is_empty() {
             return Err(AppError::unsupported(
-                "这个版本没有配置微软登录",
-                "打包时缺少微软应用的 client id，先在 bake.toml 里配置再重新编译",
+                "还没有填微软应用 ID",
+                "在「添加账号 → 微软账号」里填入你自己注册的 Azure 应用 ID 就能用",
             ));
         }
         let http = reqwest::Client::builder()

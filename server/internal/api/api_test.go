@@ -5,8 +5,11 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +22,61 @@ type harness struct {
 	handler http.Handler
 	db      *store.Store
 	priv    ed25519.PrivateKey
+	// srv 保留一份：测试要直接用服务端的方法算验证码哈希
+	srv *Server
+	// mailer 是假发信端：测试里绝不真发信
+	mailer *fakeMailer
+}
+
+// fakeMailer 顶替 Resend：只记下收件人，返回一个假 id。
+type fakeMailer struct {
+	mu   sync.Mutex
+	to   []string
+	fail bool
+}
+
+func (f *fakeMailer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	fail := f.fail
+	var body struct {
+		To      any `json:"to"`
+		Subject string `json:"subject"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	if to, ok := body.To.(string); ok {
+		f.to = append(f.to, to)
+	}
+	f.mu.Unlock()
+
+	if fail {
+		http.Error(w, `{"message":"boom"}`, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"id":"fake-mail-id"}`))
+}
+
+func (f *fakeMailer) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.to)
+}
+
+func (f *fakeMailer) lastTo() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.to) == 0 {
+		return ""
+	}
+	return f.to[len(f.to)-1]
+}
+
+// mailEndpoint 起一个假发信服务，返回它的地址（测试结束自动关）。
+func mailEndpoint(t *testing.T, f *fakeMailer) string {
+	t.Helper()
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	return srv.URL
 }
 
 func newHarness(t *testing.T) *harness {
@@ -31,20 +89,27 @@ func newHarness(t *testing.T) *harness {
 	if _, err := rand.Read(seed); err != nil {
 		t.Fatalf("生成 seed：%v", err)
 	}
-	db, err := store.Open(t.TempDir() + "/xcl.db")
+	dir := t.TempDir()
+	db, err := store.Open(dir + "/xcl.db")
 	if err != nil {
 		t.Fatalf("打开数据库：%v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
 
+	fake := &fakeMailer{}
 	srv := New(Config{
 		SignKey:               priv,
 		PowSeed:               seed,
+		StateDir:              dir,
 		RegisterPerHour:       100,
 		LoginPerMinute:        100,
 		LoginPerUserPerMinute: 100,
+		// 注册要求邮箱验证；发信打到本地假服务，绝不真发
+		ResendKey:      "test-key",
+		ResendFrom:     "XCL <no-reply@example.com>",
+		ResendEndpoint: mailEndpoint(t, fake),
 	}, db)
-	return &harness{handler: srv.Handler(), db: db, priv: priv}
+	return &harness{handler: srv.Handler(), db: db, priv: priv, srv: srv, mailer: fake}
 }
 
 func (h *harness) do(t *testing.T, method, path string, body any, token string) (*httptest.ResponseRecorder, map[string]any) {
@@ -88,12 +153,28 @@ func (h *harness) captchaProof(t *testing.T) map[string]any {
 	return map[string]any{"provider": "pow", "challenge": challenge, "nonce": nonce}
 }
 
+// seedEmailCode 把一条验证码直接写进库（测试里不走真发信）。
+func (h *harness) seedEmailCode(t *testing.T, email, purpose, code string) {
+	t.Helper()
+	now := time.Now()
+	if err := h.db.SaveEmailCode(email, purpose, h.srv.hashEmailCode(email, purpose, code),
+		now.Add(10*time.Minute), now); err != nil {
+		t.Fatalf("写验证码失败：%v", err)
+	}
+}
+
 func (h *harness) register(t *testing.T, username, password string) (*httptest.ResponseRecorder, map[string]any) {
 	t.Helper()
+	// 每次都用独立邮箱：重名测试要靠用户名冲突报错，不该先被邮箱冲突挡掉
+	email := fmt.Sprintf("%s-%d@example.com", strings.ToLower(username), time.Now().UnixNano())
+	code := "123456"
+	h.seedEmailCode(t, email, "register", code)
 	return h.do(t, http.MethodPost, "/v1/auth/register", map[string]any{
-		"username": username,
-		"password": password,
-		"captcha":  h.captchaProof(t),
+		"username":  username,
+		"password":  password,
+		"email":     email,
+		"emailCode": code,
+		"captcha":   h.captchaProof(t),
 	}, "")
 }
 
@@ -170,20 +251,26 @@ func TestRegisterRejectsDuplicate(t *testing.T) {
 
 func TestRegisterRequiresCaptcha(t *testing.T) {
 	h := newHarness(t)
+	const email = "nocaptcha@example.com"
+	h.seedEmailCode(t, email, "register", "123456")
 
 	// 不交验证
 	rec, out := h.do(t, http.MethodPost, "/v1/auth/register", map[string]any{
 		"username": "nocaptcha", "password": "password123",
+		"email": email, "emailCode": "123456",
 	}, "")
 	if rec.Code != http.StatusBadRequest || out["code"] != "captcha_failed" {
 		t.Fatalf("没有验证应当被拒，实际 %d %v", rec.Code, out["code"])
 	}
 
 	// 交一份没解出来的
+	h.seedEmailCode(t, "badcaptcha@example.com", "register", "123456")
 	rec, out = h.do(t, http.MethodPost, "/v1/auth/register", map[string]any{
-		"username": "badcaptcha",
-		"password": "password123",
-		"captcha":  map[string]any{"provider": "pow", "challenge": "bad", "nonce": "0"},
+		"username":  "badcaptcha",
+		"password":  "password123",
+		"email":     "badcaptcha@example.com",
+		"emailCode": "123456",
+		"captcha":   map[string]any{"provider": "pow", "challenge": "bad", "nonce": "0"},
 	}, "")
 	if rec.Code != http.StatusBadRequest || out["code"] != "captcha_failed" {
 		t.Fatalf("伪造的挑战应当被拒，实际 %d %v", rec.Code, out["code"])

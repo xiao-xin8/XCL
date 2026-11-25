@@ -21,10 +21,11 @@ import type { AppConfig, StartPage } from "./lib/types";
 
 // 启动页首屏要用，保持静态；下载页和设置页切过去时再取（都是本地 chunk）
 const DownloadPage = lazy(() => import("./components/DownloadPage"));
+const AccountTab = lazy(() => import("./components/AccountTab"));
 const ConnectPage = lazy(() => import("./components/ConnectPage"));
 const SettingsPage = lazy(() => import("./components/settings/SettingsPage"));
 
-const NAV_KEYS: NavKey[] = ["launch", "download", "connect", "setting"];
+const NAV_KEYS: NavKey[] = ["launch", "account", "download", "connect", "setting"];
 
 /** 懒加载页面的占位：整块居中，和全局加载指示器一个尺寸。 */
 function PageLoading() {
@@ -91,14 +92,22 @@ export default function App(props: {
 
   // 设置里可以关掉「联机」页签。配置是启动时读的，所以改完下次生效（同「启动行为」那一组）。
   const showConnectTab = bootstrap?.ui.showConnectTab ?? true;
+  const showAccountTab = bootstrap?.ui.showAccountTab ?? true;
   const navItems = useMemo(
-    () => NAV.filter((item) => showConnectTab || item.key !== "connect"),
-    [showConnectTab],
+    () =>
+      NAV.filter(
+        (item) =>
+          (showConnectTab || item.key !== "connect") &&
+          (showAccountTab || item.key !== "account"),
+      ),
+    [showConnectTab, showAccountTab],
   );
   // 页签被关掉时如果正停在那一页，退回启动页，别让界面空着
   useEffect(() => {
-    if (!showConnectTab && nav === "connect") setNav("launch");
-  }, [showConnectTab, nav]);
+    if ((!showConnectTab && nav === "connect") || (!showAccountTab && nav === "account")) {
+      setNav("launch");
+    }
+  }, [showConnectTab, showAccountTab, nav]);
 
   /**
    * 让深层组件（整合包装完）能把界面送回启动页。
@@ -199,6 +208,13 @@ export default function App(props: {
                             return (
                               <Suspense fallback={<PageLoading />}>
                                 <DownloadPage />
+                              </Suspense>
+                            );
+                          }
+                          if (key === "account") {
+                            return (
+                              <Suspense fallback={<PageLoading />}>
+                                <AccountTab />
                               </Suspense>
                             );
                           }

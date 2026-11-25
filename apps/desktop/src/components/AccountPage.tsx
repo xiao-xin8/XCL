@@ -33,13 +33,16 @@ import { playEnter } from "../motion/pageMotion";
 import PageTransition from "../motion/PageTransition";
 import { PANEL_SURFACE_SX } from "../lib/surfaces";
 import AccountAddDialog from "./AccountAddDialog";
+import ConnectLoginDialog, { type ConnectAccount } from "./ConnectLoginDialog";
 import ErrorState from "./ErrorState";
 import { PreviewBox, SkinPlaceholder } from "./SkinPreview";
+import { useToast } from "./Toast";
 
 /** 详情卡用的登录方式全称（列表 Chip 用 ACCOUNT_KIND_LABEL 的短标签）。 */
-function kindLongLabel(kind: AccountView["kind"]): string {
-  if (kind === "microsoft") return "微软正版";
-  return kind === "offline" ? "离线登录" : "第三方登录";
+function kindLongLabel(account: AccountView): string {
+  if (account.managed) return "XCL 账号";
+  if (account.kind === "microsoft") return "微软正版";
+  return account.kind === "offline" ? "离线登录" : "第三方登录";
 }
 
 /**
@@ -71,6 +74,17 @@ export default function AccountPage(props: {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   /** 添加账号弹窗 */
   const [addOpen, setAddOpen] = useState(false);
+  /** XCL 账号登录弹窗（第三方档填了自家认证地址时转过来） */
+  const [xclLoginOpen, setXclLoginOpen] = useState(false);
+  /** 自家认证服务器地址，用来识别「填的是我们自己的地址」；没注入时为 null */
+  const [ownServer, setOwnServer] = useState<string | null>(null);
+  const toast = useToast();
+
+  useEffect(() => {
+    void invoke<string | null>("xcl_auth_server")
+      .then(setOwnServer)
+      .catch(() => undefined);
+  }, []);
 
   const reload = useCallback(async () => {
     try {
@@ -95,6 +109,27 @@ export default function AccountPage(props: {
   useEffect(() => {
     void reload();
   }, [reload]);
+
+  /**
+   * 第三方档填了自家认证地址：撤掉那个弹窗，改走 XCL 账号登录。
+   *
+   * 已经登录过的不用再问一遍密码 —— 直接同步一次账号就够了。
+   * 两个弹窗不能叠着出现，所以先关添加账号再决定要不要开登录。
+   */
+  const openXclLogin = useCallback(async () => {
+    setAddOpen(false);
+    try {
+      const view = await invoke<ConnectAccount>("connect_account_state");
+      if (view.signedIn) {
+        await reload();
+        toast("已接入 XCL 账号", "success");
+        return;
+      }
+    } catch {
+      // 拿不到登录态就当没登录，照常弹登录
+    }
+    setXclLoginOpen(true);
+  }, [reload, toast]);
 
   const selected =
     accounts.find((a) => a.id === selectedId) ??
@@ -227,10 +262,23 @@ export default function AccountPage(props: {
 
       <AccountAddDialog
         open={addOpen}
+        ownServer={ownServer}
+        onXclDetected={() => void openXclLogin()}
         onClose={() => setAddOpen(false)}
         onDone={async () => {
           await reload();
           setAddOpen(false);
+        }}
+      />
+
+      {/* XCL 账号登录：登录成功后账号会自动出现在列表里 */}
+      <ConnectLoginDialog
+        open={xclLoginOpen}
+        onClose={() => setXclLoginOpen(false)}
+        onSignedIn={async () => {
+          setXclLoginOpen(false);
+          await reload();
+          toast("已登录 XCL 账号，可以直接启动", "success");
         }}
       />
     </Box>
@@ -287,7 +335,7 @@ function AccountRow(props: {
               </Typography>
               <Chip
                 size="small"
-                label={ACCOUNT_KIND_LABEL[account.kind]}
+                label={account.managed ? "XCL 账号" : ACCOUNT_KIND_LABEL[account.kind]}
                 sx={{ fontSize: 10, height: 18 }}
               />
               {account.active && (
@@ -333,6 +381,7 @@ function AccountDetail(props: {
   onChanged: () => void | Promise<void>;
 }) {
   const { account, onChanged } = props;
+  const toast = useToast();
   const [skin, setSkin] = useState<SkinRender | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<AppError | null>(null);
@@ -343,22 +392,40 @@ function AccountDetail(props: {
   /** 没手动选过就按 UUID 自动算出来的模型显示 */
   const effectiveModel: SkinModel = account.skinModel ?? skin?.model ?? "default";
 
+  /** 当前右栏显示的账号 id：异步回来的皮肤要跟它对上才落地 */
+  const currentIdRef = useRef(account.id);
+
+  /**
+   * 拉皮肤。`force` 为真时后端连缓存一起绕过 —— 刷新登录后立刻看新皮肤。
+   *
+   * 换账号时先清空占位（`effect` 里做），强制刷新时保留旧图：否则点一下
+   * 按钮预览会闪成方块脸再回来。
+   */
+  const loadSkin = useCallback(
+    async (force: boolean) => {
+      const forId = account.id;
+      try {
+        const render = await invoke<SkinRender>("skin_current", {
+          accountId: forId,
+          force,
+        });
+        // 拉的过程中切了账号：这份结果已经过时，丢掉
+        if (currentIdRef.current !== forId) return;
+        setSkin(render);
+      } catch {
+        // 没有预览不耽误管理
+      }
+    },
+    [account.id],
+  );
+
   // 换账号时重新拉皮肤
   useEffect(() => {
-    let disposed = false;
+    currentIdRef.current = account.id;
     setSkin(null);
     setConfirmDelete(false);
-    invoke<SkinRender>("skin_current", { accountId: account.id })
-      .then((render) => {
-        if (!disposed) setSkin(render);
-      })
-      .catch(() => {
-        // 没有预览不耽误管理
-      });
-    return () => {
-      disposed = true;
-    };
-  }, [account.id]);
+    void loadSkin(false);
+  }, [loadSkin]);
 
   const run = async (action: () => Promise<void>) => {
     setBusy(true);
@@ -368,6 +435,29 @@ function AccountDetail(props: {
       await onChanged();
     } catch (e: unknown) {
       setError(toAppError(e, "操作失败"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /**
+   * 「刷新登录」：续期凭据，顺带把皮肤缓存强制绕过。
+   *
+   * 两件事必须一起做 —— 只刷凭据的话，玩家在官网换完皮肤点这里，预览
+   * 还是旧的（地址索引有 TTL），看着就像按钮没生效。
+   */
+  const refreshLogin = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await invoke("account_refresh", { id: account.id });
+      await loadSkin(true);
+      toast("登录状态已刷新", "success");
+      await onChanged();
+    } catch (e: unknown) {
+      const err = toAppError(e, "刷新登录失败");
+      setError(err);
+      toast(err.message, "error");
     } finally {
       setBusy(false);
     }
@@ -419,7 +509,7 @@ function AccountDetail(props: {
           </Typography>
           <Chip
             size="small"
-            label={kindLongLabel(account.kind)}
+            label={kindLongLabel(account)}
             sx={{ fontSize: 10.5, height: 20 }}
           />
           {account.active && (
@@ -443,10 +533,16 @@ function AccountDetail(props: {
               >
                 服务器：{account.serverUrl ?? "—"}
               </Typography>
-              <Typography sx={{ fontSize: 12, color: "text.secondary" }}>
-                邮箱：{account.email ?? "—"}
-                {!account.hasPassword && "（未保存密码，不能刷新）"}
-              </Typography>
+              {account.managed ? (
+                <Typography sx={{ fontSize: 12, color: "text.secondary" }}>
+                  跟着 XCL 登录态走，登出后这条账号会自己消失
+                </Typography>
+              ) : (
+                <Typography sx={{ fontSize: 12, color: "text.secondary" }}>
+                  邮箱：{account.email ?? "—"}
+                  {!account.hasPassword && "（未保存密码，不能刷新）"}
+                </Typography>
+              )}
             </>
           )}
           {account.kind === "microsoft" && (
@@ -511,9 +607,9 @@ function AccountDetail(props: {
           {(account.kind === "authlib" || account.kind === "microsoft") && (
             <Tooltip
               title={
-                account.kind === "authlib" && !account.hasPassword
+                account.kind === "authlib" && !account.hasPassword && !account.managed
                   ? "登录时没存密码，不能刷新"
-                  : "刷新登录凭据"
+                  : "刷新登录凭据，并重新读取皮肤"
               }
             >
               <span>
@@ -521,45 +617,46 @@ function AccountDetail(props: {
                   size="small"
                   variant="outlined"
                   startIcon={<RefreshIcon sx={{ fontSize: 16 }} />}
-                  disabled={busy || (account.kind === "authlib" && !account.hasPassword)}
-                  onClick={() =>
-                    void run(async () => {
-                      await invoke("account_refresh", { id: account.id });
-                    })
+                  disabled={
+                    busy || (account.kind === "authlib" && !account.hasPassword && !account.managed)
                   }
+                  onClick={() => void refreshLogin()}
                 >
                   刷新登录
                 </Button>
               </span>
             </Tooltip>
           )}
-          <Tooltip title={confirmDelete ? "再点一次确认删除" : "删除账号"}>
-            <span>
-              <Button
-                size="small"
-                variant="outlined"
-                color={confirmDelete ? "error" : "inherit"}
-                startIcon={<DeleteOutlineIcon sx={{ fontSize: 16 }} />}
-                disabled={busy}
-                onClick={() => {
-                  if (!confirmDelete) {
-                    setConfirmDelete(true);
-                    return;
+          {/* XCL 账号跟着登录态走，删了下次同步还会回来，所以不给删 */}
+          {!account.managed && (
+            <Tooltip title={confirmDelete ? "再点一次确认删除" : "删除账号"}>
+              <span>
+                <Button
+                  size="small"
+                  variant="outlined"
+                  color={confirmDelete ? "error" : "inherit"}
+                  startIcon={<DeleteOutlineIcon sx={{ fontSize: 16 }} />}
+                  disabled={busy}
+                  onClick={() => {
+                    if (!confirmDelete) {
+                      setConfirmDelete(true);
+                      return;
+                    }
+                    void run(async () => {
+                      await invoke("account_remove", { id: account.id });
+                    });
+                  }}
+                  sx={
+                    confirmDelete
+                      ? { borderColor: "error.main", color: "error.main" }
+                      : undefined
                   }
-                  void run(async () => {
-                    await invoke("account_remove", { id: account.id });
-                  });
-                }}
-                sx={
-                  confirmDelete
-                    ? { borderColor: "error.main", color: "error.main" }
-                    : undefined
-                }
-              >
-                {confirmDelete ? "确认删除？" : "删除"}
-              </Button>
-            </span>
-          </Tooltip>
+                >
+                  {confirmDelete ? "确认删除？" : "删除"}
+                </Button>
+              </span>
+            </Tooltip>
+          )}
         </Stack>
       </Box>
       </Paper>
@@ -599,7 +696,7 @@ function AccountExtraInfo(props: { account: AccountView; skin: SkinRender | null
         <InfoRow label="UUID" value={account.uuid} mono />
         <InfoRow
           label="登录方式"
-          value={kindLongLabel(account.kind)}
+          value={kindLongLabel(account)}
         />
         <InfoRow
           label="添加时间"
@@ -608,11 +705,16 @@ function AccountExtraInfo(props: { account: AccountView; skin: SkinRender | null
         {account.kind === "authlib" && (
           <>
             <InfoRow label="认证服务器" value={account.serverUrl ?? "—"} mono />
-            <InfoRow label="登录邮箱" value={account.email ?? "—"} />
-            <InfoRow
-              label="密码"
-              value={account.hasPassword ? "已保存（可自动刷新）" : "未保存（刷新需重新登录）"}
-            />
+            {/* XCL 账号没有邮箱密码：身份就是那条联机会话 */}
+            {!account.managed && (
+              <>
+                <InfoRow label="登录邮箱" value={account.email ?? "—"} />
+                <InfoRow
+                  label="密码"
+                  value={account.hasPassword ? "已保存（可自动刷新）" : "未保存（刷新需重新登录）"}
+                />
+              </>
+            )}
           </>
         )}
         {account.kind === "offline" && (
@@ -646,7 +748,9 @@ function AccountExtraInfo(props: { account: AccountView; skin: SkinRender | null
       {account.kind === "authlib" && (
         <Box sx={{ mt: 1.5, pt: 1.5, borderTop: "1px solid", borderColor: "divider" }}>
           <Typography sx={{ fontSize: 12, color: "text.secondary", lineHeight: 1.7 }}>
-            皮肤和模型由认证服务器决定，去服务器的用户中心更换。
+            {account.managed
+              ? "皮肤和模型跟着 XCL 账号走，改完点「刷新登录」就能看到。"
+              : "皮肤和模型由认证服务器决定，去服务器的用户中心更换。"}
           </Typography>
         </Box>
       )}

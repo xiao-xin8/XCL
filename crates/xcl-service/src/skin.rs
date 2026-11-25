@@ -12,8 +12,11 @@
 //!    调整 UUID 末 5 位命中目标下标。
 //!
 //! 缓存分两层，都在 `cache/skin/` 下（可再生数据，不进便携目录）：
-//! - `index/{uuid}.json`：解析出的 URL + 时间戳，TTL 6 小时
+//! - `index/{uuid}.json`：解析出的 URL + 时间戳，TTL 30 分钟
 //! - `blob/{sha1(url)}.png`：下载到的位图，URL 不变就复用
+//!
+//! 玩家在官网换了皮肤，想立刻看到就点「刷新登录」——它会把两层缓存
+//! 一起绕过（`skin_render(.., force: true)`），重新拉一遍并覆盖索引。
 //!
 //! 任何失败都静默回落到默认皮肤：皮肤是装饰，不该因为拉不到它就弹错
 //! 拦住启动。
@@ -32,8 +35,11 @@ use xcl_core::PathLayout;
 
 use crate::AppState;
 
-/// 皮肤地址索引的缓存时长。皮肤不会经常换，6 小时足够。
-const SKIN_INDEX_TTL_SECS: u64 = 6 * 60 * 60;
+/// 皮肤地址索引的缓存时长。
+///
+/// 30 分钟：玩家在官网换完皮肤，最多等半小时启动器自己就跟上了；
+/// 想立刻看到就点「刷新登录」，那是强制绕过缓存。
+const SKIN_INDEX_TTL_SECS: u64 = 30 * 60;
 
 /// 内置默认皮肤（官方 64×64 的 Steve / Alex 贴图）。
 ///
@@ -335,7 +341,10 @@ fn parse_textures(value: &str) -> Option<ResolvedTextures> {
 }
 
 /// 皮肤位图的缓存文件名：URL 的 sha1。同一 URL 永远同一文件。
-fn blob_path(layout: &PathLayout, url: &str) -> PathBuf {
+///
+/// 外观列表取源图也复用它 —— 同一个 URL 只存一份，不会因为两个功能各下一遍
+/// 而在磁盘上留两份一样的 PNG。
+pub(crate) fn blob_path(layout: &PathLayout, url: &str) -> PathBuf {
     let mut hasher = Sha1::new();
     hasher.update(url.as_bytes());
     let mut hash = String::with_capacity(40);
@@ -349,6 +358,22 @@ fn read_index(layout: &PathLayout, uuid: &str, now: u64) -> Option<SkinIndex> {
     let text = fs::read_to_string(layout.skin_index_file(uuid)).ok()?;
     let index: SkinIndex = serde_json::from_str(&text).ok()?;
     index.is_fresh(now).then_some(index)
+}
+
+/// 不看 TTL 的索引读取：强制刷新时服务器恰好拉不动，就用这份旧地址兜底，
+/// 别把预览弄成默认皮肤。
+fn read_index_any(layout: &PathLayout, uuid: &str) -> Option<SkinIndex> {
+    let text = fs::read_to_string(layout.skin_index_file(uuid)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// 落盘索引 → 内存表示。
+fn resolved_from(index: SkinIndex) -> ResolvedTextures {
+    ResolvedTextures {
+        skin_url: index.skin_url,
+        cape_url: index.cape_url,
+        model: SkinModel::from_metadata(index.model.as_deref()),
+    }
 }
 
 fn write_index(layout: &PathLayout, uuid: &str, index: &SkinIndex) {
@@ -391,10 +416,15 @@ async fn fetch_textures(profile_url: &str) -> Option<ResolvedTextures> {
 }
 
 /// 下载皮肤位图，带磁盘缓存。失败返回 `None`。
-async fn cached_download(layout: &PathLayout, url: &str) -> Option<Vec<u8>> {
+///
+/// `force` = 跳过磁盘缓存重新下载：有些站点贴图 URL 不带内容哈希
+/// （同一 URL 内容会变），只靠 URL 区分不出新旧。
+async fn cached_download(layout: &PathLayout, url: &str, force: bool) -> Option<Vec<u8>> {
     let path = blob_path(layout, url);
-    if let Ok(bytes) = fs::read(&path) {
-        return Some(bytes);
+    if !force {
+        if let Ok(bytes) = fs::read(&path) {
+            return Some(bytes);
+        }
     }
     let http = reqwest::Client::builder()
         .user_agent(format!("XCL/{} (skin)", env!("CARGO_PKG_VERSION")))
@@ -418,7 +448,7 @@ async fn cached_download(layout: &PathLayout, url: &str) -> Option<Vec<u8>> {
 }
 
 /// 内置默认皮肤的渲染数据。`preferred` 是离线账号手动选的模型；`None` 按 UUID 自动。
-fn default_render(uuid: Option<&str>, preferred: Option<SkinModel>) -> SkinRender {
+pub(crate) fn default_render(uuid: Option<&str>, preferred: Option<SkinModel>) -> SkinRender {
     let model = preferred.unwrap_or_else(|| uuid.map(offline_model).unwrap_or_default());
     let png = match model {
         SkinModel::Slim => ALEX_PNG,
@@ -438,7 +468,10 @@ impl AppState {
     /// `account_id` 为 `None` 时用当前账号。永不失败：任何一步出问题
     /// （没配服务器、profile 端点没实现、下载超时……）都回落到内置默认
     /// 皮肤 —— 皮肤是装饰，不能因为它弹错挡住启动。
-    pub async fn skin_render(&self, account_id: Option<&str>) -> SkinRender {
+    ///
+    /// `force` = 完全绕过缓存（索引 TTL 与位图磁盘缓存都跳过），
+    /// 点「刷新登录」时用。拉不动时退回旧索引，不会把预览变成默认皮肤。
+    pub async fn skin_render(&self, account_id: Option<&str>, force: bool) -> SkinRender {
         let account = {
             let store = self
                 .accounts
@@ -477,14 +510,15 @@ impl AppState {
             return default_render(Some(&account.uuid), None);
         };
 
-        // 1. 解析皮肤地址（TTL 缓存；过期或没有才请求服务器）
+        // 1. 解析皮肤地址（TTL 缓存；过期、没有、或强制刷新时才问服务器）
         let now = now_secs();
-        let textures = match read_index(&self.layout, &account.uuid, now) {
-            Some(index) => ResolvedTextures {
-                skin_url: index.skin_url,
-                cape_url: index.cape_url,
-                model: SkinModel::from_metadata(index.model.as_deref()),
-            },
+        let cached = if force {
+            None
+        } else {
+            read_index(&self.layout, &account.uuid, now)
+        };
+        let textures = match cached {
+            Some(index) => resolved_from(index),
             None => match fetch_textures(&profile_url).await {
                 Some(resolved) => {
                     write_index(
@@ -499,7 +533,12 @@ impl AppState {
                     );
                     resolved
                 }
-                None => return default_render(Some(&account.uuid), None),
+                // 强制刷新没拉到：退回上次的地址（哪怕已过期），
+                // 预览保持原样，下一次再点还能重试
+                None => match read_index_any(&self.layout, &account.uuid) {
+                    Some(index) => resolved_from(index),
+                    None => return default_render(Some(&account.uuid), None),
+                },
             },
         };
 
@@ -507,11 +546,11 @@ impl AppState {
         let Some(skin_url) = textures.skin_url else {
             return default_render(Some(&account.uuid), None);
         };
-        let Some(skin_bytes) = cached_download(&self.layout, &skin_url).await else {
+        let Some(skin_bytes) = cached_download(&self.layout, &skin_url, force).await else {
             return default_render(Some(&account.uuid), None);
         };
         let cape = match textures.cape_url {
-            Some(url) => cached_download(&self.layout, &url).await,
+            Some(url) => cached_download(&self.layout, &url, force).await,
             None => None,
         };
         SkinRender {

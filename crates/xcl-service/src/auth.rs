@@ -92,6 +92,11 @@ pub struct AccountView {
     pub created_at_ms: i64,
     /// 离线账号手动选的默认皮肤模型；`None` = 按 UUID 自动
     pub skin_model: Option<SkinModel>,
+    /// 这条账号是自己长出来的（XCL 账号），不是手动添加的。
+    ///
+    /// 它跟着联机登录态走：登录后有、登出后没，界面上不能删、也
+    /// 不该显示邮箱/密码那些只有第三方账号才有的东西。
+    pub managed: bool,
 }
 
 /// 登录第三方账号的结果。
@@ -162,6 +167,120 @@ fn view(account: &Account, active_id: Option<&str>) -> AccountView {
         active: Some(account.id.as_str()) == active_id,
         created_at_ms: account.created_at_ms,
         skin_model: account.skin_model,
+        managed: is_xcl_account(account),
+    }
+}
+
+// ---------- XCL 账号（自家外置登录）----------
+
+/// 自家 Yggdrasil API 根的路径段。和 `xcld` 的路由一致，改这里等于改协议。
+const XCL_YGG_PATH: &str = "/mcapi";
+
+/// 自家 Yggdrasil API 根，形如 `https://account.example.com/mcapi`。
+///
+/// 没注入账号服务地址（自编译的公开版）时是 `None` —— 那种构建里
+/// 「XCL 账号」这个概念根本不存在，所有相关逻辑自然跳过。
+pub fn xcl_ygg_url() -> Option<String> {
+    let base = crate::connect_account::server();
+    let base = base.trim_end_matches('/');
+    (!base.is_empty()).then(|| format!("{base}{XCL_YGG_PATH}"))
+}
+
+/// 这条账号是不是由登录态自动维护的 XCL 账号。
+///
+/// 判据是认证服务器地址，不另存标记：手动填了自家地址的账号
+/// 也是同一个东西，不该出现「两个 XCL 账号」。
+pub fn is_xcl_account(account: &Account) -> bool {
+    if !account.is_authlib() {
+        return false;
+    }
+    match (account.server_url.as_deref(), xcl_ygg_url()) {
+        (Some(url), Some(own)) => url.trim_end_matches('/') == own,
+        _ => false,
+    }
+}
+
+/// 把当前登录态同步成一条账号：登录了就有，没登录就没有。
+///
+/// 幂等，可以随便调。已有账号并且名字、令牌都在时直接返回，不出网 ——
+/// 账号页每次打开都会走一遍，不能每次都打一次服务端。
+pub async fn sync_xcl_account(state: &AppState) -> Result<Option<AccountView>, AppError> {
+    let Some(server_url) = xcl_ygg_url() else {
+        return Ok(None);
+    };
+    let session = crate::connect_account::state(state);
+    if !session.signed_in {
+        forget_xcl_account(state);
+        return Ok(None);
+    }
+    let Some(username) = session.username.clone() else {
+        return Ok(None);
+    };
+
+    let existing = {
+        let store = state.lock_accounts();
+        store
+            .accounts
+            .iter()
+            .find(|a| is_xcl_account(a))
+            .cloned()
+    };
+    if let Some(account) = existing.as_ref()
+        && account.username == username
+        && account.access_token.as_ref().is_some_and(|t| !t.is_empty())
+    {
+        let store = state.lock_accounts();
+        return Ok(Some(view(account, store.active_id.as_deref())));
+    }
+
+    let issued = crate::connect_account::issue_ygg_token(state).await?;
+    let mut store = state.lock_accounts();
+    let account = Account {
+        // 已经有一条就沿用它的 id 与创建时间：前端选中状态不会因为
+        // 一次同步就丢掉
+        id: existing
+            .as_ref()
+            .map(|a| a.id.clone())
+            .unwrap_or_else(xcl_auth::new_id),
+        kind: AccountKind::Authlib,
+        username: issued.name,
+        uuid: issued.uuid,
+        created_at_ms: existing
+            .as_ref()
+            .map(|a| a.created_at_ms)
+            .unwrap_or_else(xcl_auth::now_ms),
+        skin_model: None,
+        server_url: Some(server_url),
+        email: None,
+        password: None,
+        access_token: Some(issued.access_token),
+        client_token: Some(issued.client_token),
+        msa: None,
+    };
+    store.upsert(account.clone());
+    // 一个账号都没有时，长出来的这条直接当当前账号
+    if store.active_id.is_none() {
+        store.set_active(&account.id);
+    }
+    save(&state.layout, &store)?;
+    Ok(Some(view(&account, store.active_id.as_deref())))
+}
+
+/// 登录态没了就把这条账号收掉。当前账号被收掉时后端会让位给剩下的第一个。
+pub fn forget_xcl_account(state: &AppState) {
+    let mut store = state.lock_accounts();
+    let before = store.accounts.len();
+    let xcl: Vec<String> = store
+        .accounts
+        .iter()
+        .filter(|a| is_xcl_account(a))
+        .map(|a| a.id.clone())
+        .collect();
+    for id in xcl {
+        store.remove(&id);
+    }
+    if store.accounts.len() != before {
+        let _ = save(&state.layout, &store);
     }
 }
 
@@ -195,6 +314,9 @@ pub enum MsaPollView {
 /// 纯数据 + 节奏规则，不碰网络，可单测。
 pub struct MsaPendingLogin {
     device_code: String,
+    /// 这次登录用的 Azure 应用 id。跟着状态走而不是每次现读配置：
+    /// 玩家中途改了 id，轮询还得用同一份，否则微软那头对不上。
+    client_id: String,
     /// 设备码本身的有效期（只约束「等输码」阶段；拿到微软令牌后作废）
     deadline_ms: i64,
     /// 最早发起下一次轮询的时刻
@@ -209,10 +331,17 @@ pub struct MsaPendingLogin {
 }
 
 impl MsaPendingLogin {
-    fn new(device_code: String, expires_in_secs: u64, interval_secs: u64, now_ms: i64) -> Self {
+    fn new(
+        device_code: String,
+        client_id: String,
+        expires_in_secs: u64,
+        interval_secs: u64,
+        now_ms: i64,
+    ) -> Self {
         let interval_ms = (interval_secs.max(1) as i64) * 1000;
         Self {
             device_code,
+            client_id,
             deadline_ms: now_ms + (expires_in_secs as i64) * 1000,
             next_poll_ms: now_ms + interval_ms,
             interval_ms,
@@ -476,14 +605,30 @@ impl AppState {
 
     // ---------- 微软登录（设备代码流）----------
 
+    /// 微软登录用的 Azure 应用 id。
+    ///
+    /// 玩家在「添加账号 → 微软账号」里可以自己填一个，存在 `config.toml`；
+    /// 没填才回落到构建期烘进二进制的那份。两边都空就会由 `MsaClient::new`
+    /// 报「还没有填微软应用 ID」—— 那句话是给玩家看的最后一道兜底。
+    fn msa_client_id(&self) -> String {
+        let custom = self.config().msa_client_id.trim().to_string();
+        if custom.is_empty() {
+            xcl_core::config::MSA_CLIENT_ID.to_string()
+        } else {
+            custom
+        }
+    }
+
     /// 第一步：取设备码，返回给前端展示的验证码信息。
     ///
     /// 已有进行中的登录会被顶掉 —— 「重新点一次登录」的直觉就是重来。
     pub async fn msa_begin(&self) -> Result<MsaLoginStart, AppError> {
-        let client = MsaClient::new(xcl_core::config::MSA_CLIENT_ID)?;
+        let client_id = self.msa_client_id();
+        let client = MsaClient::new(&client_id)?;
         let code = client.start_device_code().await?;
         let pending = MsaPendingLogin::new(
             code.device_code.clone(),
+            client_id,
             code.expires_in,
             code.interval,
             xcl_auth::now_ms(),
@@ -526,7 +671,7 @@ impl AppState {
             return Ok(MsaPollView::Waiting);
         }
 
-        let client = MsaClient::new(xcl_core::config::MSA_CLIENT_ID)?;
+        let client = MsaClient::new(&pending.client_id)?;
         match client.poll_device_token(&pending.device_code).await {
             Ok(DevicePoll::Pending) => {
                 pending.note_pending(now);
@@ -566,7 +711,7 @@ impl AppState {
         pending: MsaPendingLogin,
         tokens: &MsaTokens,
     ) -> Result<MsaPollView, AppError> {
-        let client = MsaClient::new(xcl_core::config::MSA_CLIENT_ID)?;
+        let client = MsaClient::new(&pending.client_id)?;
         match client.minecraft_chain(&tokens.access_token).await {
             Ok(session) => {
                 let account = build_msa_account(&session, tokens);
@@ -621,13 +766,24 @@ impl AppState {
     pub async fn refresh_account(&self, id: &str) -> Result<AccountView, AppError> {
         let kind = {
             let store = self.lock_accounts();
-            store.find(id).map(|a| a.kind)
+            store.find(id).map(|a| (a.kind, is_xcl_account(a)))
         };
         match kind {
             None => Err(AppError::not_found("账号不存在", "它可能已经被删掉了")),
-            Some(AccountKind::Authlib) => self.refresh_authlib_account(id).await,
-            Some(AccountKind::Microsoft) => self.refresh_microsoft_account(id).await,
-            Some(AccountKind::Offline) => Err(AppError::unsupported(
+            // 自家账号不需要密码：联机会话还在就重新签一张
+            Some((_, true)) => sync_xcl_account(self)
+                .await?
+                .ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::Unauthorized,
+                        "XCL 账号登录已失效",
+                        "这条账号跟着联机登录态走，重新登录之后会自动回来",
+                    )
+                    .with_hint("去联机页登录，或重新添加一次")
+                }),
+            Some((AccountKind::Authlib, false)) => self.refresh_authlib_account(id).await,
+            Some((AccountKind::Microsoft, false)) => self.refresh_microsoft_account(id).await,
+            Some((AccountKind::Offline, false)) => Err(AppError::unsupported(
                 "离线账号不需要刷新",
                 "离线登录不依赖任何服务器，随时可用",
             )),
@@ -661,7 +817,7 @@ impl AppState {
             return Ok(view(&fresh, self.lock_accounts().active_id.as_deref()));
         }
 
-        let client = MsaClient::new(xcl_core::config::MSA_CLIENT_ID)?;
+        let client = MsaClient::new(&self.msa_client_id())?;
         let id = fresh.id.clone();
         let out = client
             .refresh_full(&creds.refresh_token, |rotated| {
@@ -885,6 +1041,11 @@ impl AppState {
                 };
                 return self.store_session(&account.id, session);
             }
+        }
+
+        // 自家账号不存密码：联机会话还在，就让服务端重新签一张
+        if is_xcl_account(&account) && sync_xcl_account(self).await.is_ok() {
+            return Ok(());
         }
 
         Err(AppError::validation(
@@ -1406,7 +1567,7 @@ mod tests {
     #[test]
     fn msa_pending_login_paces_polls() {
         // interval=5s：到点前不查、到点才查
-        let mut pending = MsaPendingLogin::new("dev".into(), 900, 5, 1_000);
+        let mut pending = MsaPendingLogin::new("dev".into(), "cid".into(), 900, 5, 1_000);
         assert!(!pending.poll_due(1_000), "刚建好还没到首个间隔");
         assert!(pending.poll_due(6_000));
         pending.note_pending(6_000);
@@ -1417,7 +1578,7 @@ mod tests {
     #[test]
     fn msa_slow_down_increments_interval_permanently() {
         // RFC 8628：slow_down 后间隔永久 +5 秒，不是只加一次
-        let mut pending = MsaPendingLogin::new("dev".into(), 900, 5, 0);
+        let mut pending = MsaPendingLogin::new("dev".into(), "cid".into(), 900, 5, 0);
         pending.note_slow_down(0);
         assert_eq!(pending.interval_ms, 10_000);
         assert!(pending.poll_due(10_000));
@@ -1428,7 +1589,7 @@ mod tests {
     #[test]
     fn msa_poll_tolerates_three_network_failures() {
         // 玩家正在输码：连续 3 次传输失败继续等，第 4 次才终止
-        let mut pending = MsaPendingLogin::new("dev".into(), 900, 5, 0);
+        let mut pending = MsaPendingLogin::new("dev".into(), "cid".into(), 900, 5, 0);
         assert!(pending.note_failure(0));
         assert!(pending.note_failure(0));
         assert!(pending.note_failure(0));
@@ -1437,7 +1598,7 @@ mod tests {
 
     #[test]
     fn msa_pending_expiry_only_governs_waiting_phase() {
-        let pending = MsaPendingLogin::new("dev".into(), 900, 5, 0);
+        let pending = MsaPendingLogin::new("dev".into(), "cid".into(), 900, 5, 0);
         assert!(!pending.is_expired(899_000));
         assert!(pending.is_expired(900_000));
     }

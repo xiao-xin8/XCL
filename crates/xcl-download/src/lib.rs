@@ -153,6 +153,25 @@ impl Progress {
         self.finish_file();
     }
 
+    /// 自动补跑失败文件前调用：把上一轮记的「已完成 / 失败」撤掉，
+    /// 重下时重新记，避免最终数字把同一份文件算两次。
+    pub fn restart_failed_files(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let count = count as usize;
+        let _ = self
+            .finished_files
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(current.saturating_sub(count))
+            });
+        let _ = self
+            .failed_files
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(current.saturating_sub(count))
+            });
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             total_bytes: self.total_bytes.load(Ordering::Relaxed),
@@ -262,6 +281,9 @@ pub struct DownloadSummary {
     pub cancelled: bool,
     /// 失败项的名称，便于界面提示"哪些没下来"
     pub failures: Vec<String>,
+    /// 失败项的原始条目，供上层自动补一轮；`failures` 里可能还有任务异常，
+    /// 那类没有条目可重试。
+    pub failed_items: Vec<DownloadItem>,
 }
 
 #[derive(Debug, Clone)]
@@ -305,7 +327,7 @@ pub async fn run(
     // 单文件最多 `max_connections` 条，全局最多 `total_connections` 条。
     let split_permits = Arc::new(Semaphore::new(options.split.total_connections.max(1)));
 
-    let mut tasks: JoinSet<(String, FileOutcome)> = JoinSet::new();
+    let mut tasks: JoinSet<(DownloadItem, FileOutcome)> = JoinSet::new();
 
     for item in items {
         // 先拿许可再投递：许可用完就等，天然形成背压。
@@ -348,12 +370,13 @@ pub async fn run(
     let mut summary = DownloadSummary::default();
     while let Some(joined) = tasks.join_next().await {
         match joined {
-            Ok((name, outcome)) => match outcome {
+            Ok((item, outcome)) => match outcome {
                 FileOutcome::Downloaded => summary.downloaded += 1,
                 FileOutcome::Skipped => summary.skipped += 1,
                 FileOutcome::Failed => {
                     summary.failed += 1;
-                    summary.failures.push(name);
+                    summary.failures.push(item.name.clone());
+                    summary.failed_items.push(item);
                 }
             },
             Err(err) => {
@@ -374,17 +397,17 @@ async fn process_item(
     attempts_per_url: u32,
     split_cfg: SplitConfig,
     split_permits: Arc<Semaphore>,
-) -> (String, FileOutcome) {
+) -> (DownloadItem, FileOutcome) {
     if cancel.is_cancelled() {
         progress.file_failed();
-        return (item.name, FileOutcome::Failed);
+        return (item, FileOutcome::Failed);
     }
 
     if is_up_to_date(&item).await {
         // 跳过也要计入字节，否则进度永远差一截
         progress.add_bytes(item.size);
         progress.file_skipped();
-        return (item.name, FileOutcome::Skipped);
+        return (item, FileOutcome::Skipped);
     }
 
     // 这个文件单独一本账：内部所有加减都过它，收尾再按最终结果结算一次。
@@ -418,7 +441,7 @@ async fn process_item(
         FileOutcome::Skipped => progress.file_skipped(),
         FileOutcome::Failed => progress.file_failed(),
     }
-    (item.name, outcome)
+    (item, outcome)
 }
 
 /// 真正干活的部分：只管把文件弄下来，不碰 `finished_*` 那几个计数。
@@ -1353,6 +1376,21 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn restart_failed_rewinds_finished_and_failed_counts() {
+        let progress = Progress::new(0, 2);
+        progress.file_failed();
+        progress.file_failed();
+        let before = progress.snapshot();
+        assert_eq!(before.finished_files, 2);
+        assert_eq!(before.failed_files, 2);
+
+        progress.restart_failed_files(1);
+        let after = progress.snapshot();
+        assert_eq!(after.finished_files, 1);
+        assert_eq!(after.failed_files, 1);
+    }
+
     #[tokio::test]
     async fn downloads_and_reports() {
         let dir = temp_dir("ok");
@@ -1446,6 +1484,8 @@ mod tests {
         .await;
 
         assert_eq!(summary.failed, 1);
+        assert_eq!(summary.failed_items.len(), 1);
+        assert_eq!(summary.failed_items[0].name, "c.txt");
         assert!(!dest.exists(), "校验失败不能留下成品文件");
         assert!(!part_path(&dest).exists(), "临时文件必须清掉");
         let _ = std::fs::remove_dir_all(&dir);

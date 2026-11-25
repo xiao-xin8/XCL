@@ -28,6 +28,10 @@ use crate::AppState;
 /// 再慢就会「一顿一顿」了。
 pub(crate) const SAMPLE_MS: u64 = 250;
 
+/// 一轮跑完后，把失败的文件自动再补几轮由 `download.autoRetryRounds` 控制。
+/// 补跑前等一下，让瞬时网络抖动过去。
+const AUTO_RETRY_DELAY: Duration = Duration::from_millis(800);
+
 /// 失败项最多回传几条 —— 全量传过去没意义，界面也放不下。
 const MAX_FAILURES: usize = 5;
 
@@ -447,13 +451,52 @@ pub(crate) async fn run_task(
     emit: ProgressSink,
     on_success: Option<Box<dyn FnOnce() + Send>>,
 ) {
-    let download = xcl_download::run(
-        items,
-        fetcher,
-        Arc::clone(&progress),
-        options,
-        cancel.clone(),
-    );
+    let progress_for_run = Arc::clone(&progress);
+    let retry_rounds = state.config().download.auto_retry_rounds as usize;
+    let download = async move {
+        let mut summary = xcl_download::run(
+            items,
+            Arc::clone(&fetcher),
+            Arc::clone(&progress_for_run),
+            options.clone(),
+            cancel.clone(),
+        )
+        .await;
+
+        // 一轮结束后失败的文件按设置自动补跑。只补失败项，不会再碰已经下好的。
+        for _ in 0..retry_rounds {
+            if summary.cancelled || summary.failed == 0 {
+                break;
+            }
+            let retry_items = std::mem::take(&mut summary.failed_items);
+            if retry_items.is_empty() {
+                break;
+            }
+            progress_for_run.restart_failed_files(retry_items.len());
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    summary.cancelled = true;
+                    break;
+                }
+                _ = tokio::time::sleep(AUTO_RETRY_DELAY) => {}
+            }
+            let retry = xcl_download::run(
+                retry_items,
+                Arc::clone(&fetcher),
+                Arc::clone(&progress_for_run),
+                options.clone(),
+                cancel.clone(),
+            )
+            .await;
+            summary.downloaded += retry.downloaded;
+            summary.skipped += retry.skipped;
+            summary.failed = retry.failed;
+            summary.failures = retry.failures;
+            summary.failed_items = retry.failed_items;
+            summary.cancelled |= retry.cancelled;
+        }
+        summary
+    };
     tokio::pin!(download);
 
     let mut ticker = tokio::time::interval(Duration::from_millis(SAMPLE_MS));

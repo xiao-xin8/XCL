@@ -20,6 +20,8 @@ type AppInfo = {
   targetOs: string;
   targetArch: string;
   debug: boolean;
+  /** 构建期注入的官网地址；没注入时为空串 */
+  siteHome: string;
 };
 
 /**
@@ -98,12 +100,12 @@ const H2_SX = {
   letterSpacing: -0.2,
 } as const;
 
-const LINKS: { Icon: ElementType; title: string; desc: string; url: string }[] = [
+const LINKS: { Icon: ElementType; title: string; desc: string; url?: string }[] = [
   {
     Icon: LanguageOutlined,
     title: "官网",
     desc: "下载、更新日志与版本信息",
-    url: "https://xcl.xiaoxinhub.com",
+    // url 由 app_info 的 siteHome 注入；构建里没有官网地址时这一行不显示
   },
   {
     Icon: GitHub,
@@ -215,7 +217,7 @@ export default function AboutSection() {
               )}
             </Box>
             <Typography sx={{ fontSize: 13, color: "text.secondary", mt: 0.5 }}>
-              一个安静、顺手的 Minecraft 启动器。
+              安静、顺手的 Minecraft 启动器，从零重写。
             </Typography>
           </Box>
         </Box>
@@ -253,10 +255,10 @@ export default function AboutSection() {
 
       <Paper variant="outlined" sx={{ borderRadius: 1, p: 3 }}>
         <Typography sx={EYEBROW_SX}>关于 XCL</Typography>
-        <Typography sx={H2_SX}>先把启动这件事做好</Typography>
+        <Typography sx={H2_SX}>新一代 Minecraft 启动器</Typography>
         <Typography sx={{ fontSize: 12.5, color: "text.secondary", lineHeight: 1.95, mt: 1 }}>
-          XCL 是一个 Minecraft 启动器。找版本、装模组、点启动，然后进游戏 ——
-          每天要做的就这几件事，把它做顺就够了。
+          XCL 不继承任何历史包袱：Rust + Tauri 2 的本地内核，React 19 的界面，整套从零搭起。
+          找版本、装模组、点启动，然后进游戏 —— 每天要做的就这几件事，把它做顺就够了。
         </Typography>
         <Typography sx={{ fontSize: 12.5, color: "text.secondary", lineHeight: 1.95, mt: 1 }}>
           所有东西都在本地。没有正版账号也能离线玩；想登录就登录 ——
@@ -379,9 +381,10 @@ export default function AboutSection() {
           </Typography>
         </Box>
         <Box sx={{ "& > * + *": { borderTop: "1px solid", borderColor: "divider" } }}>
-          {LINKS.map((item) => (
-            <LinkRow key={item.title} {...item} />
-          ))}
+          {LINKS.map((item) => {
+            const url = item.url ?? info?.siteHome ?? "";
+            return url ? <LinkRow key={item.title} {...item} url={url} /> : null;
+          })}
         </Box>
       </Paper>
 

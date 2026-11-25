@@ -179,13 +179,15 @@ func TestVerifyRejectsBrokenHash(t *testing.T) {
 // ---------- 输入规则 ----------
 
 func TestValidateUsername(t *testing.T) {
-	valid := []string{"abc", "Xiao_Xin", "player-1", strings.Repeat("a", UsernameMaxLen)}
+	valid := []string{"abc", "Xiao_Xin", "WASD", strings.Repeat("a", UsernameMaxLen)}
 	for _, name := range valid {
 		if err := ValidateUsername(name); err != nil {
 			t.Fatalf("%q 应当合法：%v", name, err)
 		}
 	}
-	invalid := []string{"", "ab", "小鑫", "has space", "emoji😀", "semi;colon", strings.Repeat("a", UsernameMaxLen+1)}
+	// 短横线不再允许：账号名就是 MC 玩家名，客户端只认 [A-Za-z0-9_]
+	invalid := []string{"", "ab", "小鑫", "has space", "emoji😀", "semi;colon",
+		"player-1", strings.Repeat("a", UsernameMaxLen+1)}
 	for _, name := range invalid {
 		if err := ValidateUsername(name); err == nil {
 			t.Fatalf("%q 应当被拒", name)

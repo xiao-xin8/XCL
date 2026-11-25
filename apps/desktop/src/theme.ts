@@ -404,7 +404,22 @@ export function createAppTheme(mode: ThemeMode, options: ThemeOptions = {}): The
         },
       },
       MuiPaper: { defaultProps: { elevation: 0 } },
-      MuiTooltip: { defaultProps: { enterDelay: 400 } },
+      MuiTooltip: {
+        defaultProps: { enterDelay: 400 },
+        styleOverrides: {
+          // 悬停提示统一用主题色底 + 主题色对比字，不走 MUI 默认的灰底。
+          tooltip: {
+            backgroundColor: brand.main,
+            color: brand.contrast,
+            fontSize: 12,
+            fontWeight: 500,
+            boxShadow: "0 2px 8px rgba(0,0,0,0.18)",
+          },
+          arrow: {
+            color: brand.main,
+          },
+        },
+      },
       // Chip 源码把圆角写死成 16，正好等于统一值；显式再钉一遍，
       // 将后 MUI 改默认也不会破坏全局一致性。
       MuiChip: {

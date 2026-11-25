@@ -14,16 +14,23 @@ import { SKIN_FADE } from "../motion/tokens";
  * 拖拽旋转是 skinview3d 内置的 OrbitControls，不用自己接。
  */
 export default function SkinViewer3D(props: {
-  /** base64 PNG，不带 `data:` 前缀 */
-  skin: string;
-  /** base64 PNG；没有披风传 null */
+  /** base64 PNG，不带 `data:` 前缀；与 `skinUrl` 二选一，`skinUrl` 优先 */
+  skin?: string;
+  /** 贴图 URL（直连，对方需允许跨域）；有值时不再拼 dataURL */
+  skinUrl?: string | null;
+  /** base64 PNG；没有披风传 null；与 `capeUrl` 二选一 */
   cape?: string | null;
+  /** 披风 URL（直连） */
+  capeUrl?: string | null;
   model: SkinModel;
   height?: number;
   /** 不可见时暂停渲染循环，省电 */
   paused?: boolean;
 }) {
-  const { skin, cape, model, height = 128, paused = false } = props;
+  const { skin, skinUrl, cape, capeUrl, model, height = 128, paused = false } = props;
+  // 直连 URL 优先；否则把 base64 拼成 dataURL（老调用方不变）。
+  const skinSrc = skinUrl ?? (skin ? `data:image/png;base64,${skin}` : null);
+  const capeSrc = capeUrl ?? (cape ? `data:image/png;base64,${cape}` : null);
   const boxRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const viewerRef = useRef<SkinViewer | null>(null);
@@ -78,13 +85,15 @@ export default function SkinViewer3D(props: {
     // 3.4.2 起 autoRotate 是实例属性不是构造参数
     viewer.autoRotate = true;
     viewer.autoRotateSpeed = 0.6;
-    // 别光站着转：加一个原地行走动画（四肢摆动 + 头部微晃），
-    // 与 autoRotate 互不干扰——一个管角色、一个管相机
+    // 原地行走动画（四肢摆动 + 头部微晃），与 autoRotate 互不干扰
     viewer.animation = new WalkingAnimation();
     viewerRef.current = viewer;
 
     const observer = new ResizeObserver(() => {
-      viewer.setSize(box.clientWidth, height);
+      // 容器宽度可能瞬间塌成 0（布局重排 / 侧栏收起），
+      // 此时 setSize(0) 会把 framebuffer 设成 0 尺寸 → WebGL 报错。
+      const w = box.clientWidth;
+      if (w > 0 && height > 0) viewer.setSize(w, height);
     });
     observer.observe(box);
 
@@ -102,7 +111,7 @@ export default function SkinViewer3D(props: {
     const box = boxRef.current;
     const viewer = viewerRef.current;
     if (!box || !viewer) return;
-    viewer.setSize(box.clientWidth, height);
+    if (box.clientWidth > 0 && height > 0) viewer.setSize(box.clientWidth, height);
   }, [height]);
 
   // 兜底：WebView2 下窗口 resize 时 ResizeObserver 偶发不触发，canvas 会
@@ -127,23 +136,29 @@ export default function SkinViewer3D(props: {
     };
   }, []);
 
-  // 皮肤数据变化 → 重新加载。损坏的图片不炸界面，保持上一次的样子。
+  // 皮肤 / 披风数据变化 → 重新加载。损坏的图片不炸界面，保持上一次的样子。
   useEffect(() => {
     const viewer = viewerRef.current;
-    if (!viewer || !skin) return;
-    const skinUrl = `data:image/png;base64,${skin}`;
-    const capeUrl = cape ? `data:image/png;base64,${cape}` : null;
+    if (!viewer) return;
+
+    // 披风先落定，再管皮肤 —— 两边互不依赖。
+    // 以前 `loadCape` 挂在 `loadSkin().then` 里：皮肤那张图一旦加载失败
+    // （远端超时 / 跨域），这条链就断了，披风永远摘不掉，表现成
+    // 「点了退出预览，披风还挂在身上」。
+    if (capeSrc === null) {
+      viewer.loadCape(null);
+    } else {
+      void Promise.resolve(viewer.loadCape(capeSrc)).catch(() => undefined);
+    }
+
+    if (!skinSrc) {
+      reveal();
+      return;
+    }
     void viewer
-      .loadSkin(skinUrl, { model })
+      .loadSkin(skinSrc, { model })
       .then(() => {
         // 卸载后 viewerRef 已换人，别再往旧 viewer 上加载
-        if (viewerRef.current !== viewer) return;
-        // 重载签名只收纯 null，先把 string|null 收窄
-        return capeUrl === null
-          ? viewer.loadCape(null)
-          : viewer.loadCape(capeUrl);
-      })
-      .then(() => {
         if (viewerRef.current !== viewer) return;
         // 等下一帧再淡入：这一帧画布上已经是新模型，不会先淡入一块空白
         requestAnimationFrame(() => {
@@ -157,12 +172,28 @@ export default function SkinViewer3D(props: {
       });
     // reveal 只写 ref / state，不需要进依赖
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [skin, cape, model]);
+  }, [skinSrc, capeSrc, model]);
 
-  // 暂停 / 恢复渲染循环
+  // 暂停 / 恢复渲染循环：prop 显式暂停，或滚出视口自动暂停（省 GPU）。
   useEffect(() => {
     const viewer = viewerRef.current;
     if (viewer) viewer.renderPaused = paused;
+  }, [paused]);
+
+  useEffect(() => {
+    const box = boxRef.current;
+    if (!box) return;
+    // 离开视口（含外观页切换到商店、把预览卡遮住）就暂停渲染循环
+    const io = new IntersectionObserver(
+      (entries) => {
+        const viewer = viewerRef.current;
+        if (!viewer) return;
+        viewer.renderPaused = paused || !entries.some((e) => e.isIntersecting);
+      },
+      { threshold: 0 },
+    );
+    io.observe(box);
+    return () => io.disconnect();
   }, [paused]);
 
   return (

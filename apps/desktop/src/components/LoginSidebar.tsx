@@ -264,17 +264,19 @@ export default function LoginSidebar(props: {
             {account && (
               <Chip
                 size="small"
-                label={account.kind === "authlib" ? "第三方" : "离线"}
+                label={account.managed ? "XCL" : account.kind === "authlib" ? "第三方" : "离线"}
                 sx={{ fontSize: 10, height: 18 }}
               />
             )}
           </Stack>
           <Typography sx={{ fontSize: 10.5, color: "text.secondary", lineHeight: 1.5 }} noWrap>
-            {account?.kind === "authlib"
-              ? (account.serverUrl ?? "第三方登录")
-              : account
-                ? "离线登录 · 默认 Steve / Alex 皮肤"
-                : "启动游戏前需要先添加一个账号"}
+            {account?.managed
+              ? "XCL 账号 · 跟着登录态自动出现"
+              : account?.kind === "authlib"
+                ? (account.serverUrl ?? "第三方登录")
+                : account
+                  ? "离线登录 · 默认 Steve / Alex 皮肤"
+                  : "启动游戏前需要先添加一个账号"}
           </Typography>
         </Box>
 
@@ -399,13 +401,17 @@ function AccountSwitchRow(props: {
               </Typography>
               <Chip
                 size="small"
-                label={account.kind === "offline" ? "离线" : "第三方"}
+                label={account.managed ? "XCL" : account.kind === "offline" ? "离线" : "第三方"}
                 sx={{ fontSize: 9.5, height: 16, flexShrink: 0 }}
               />
             </Stack>
           }
           secondary={
-            account.kind === "authlib" && account.serverUrl ? (
+            account.managed ? (
+              <Typography sx={{ fontSize: 10, color: "text.secondary" }}>
+                XCL 账号
+              </Typography>
+            ) : account.kind === "authlib" && account.serverUrl ? (
               <Typography
                 sx={{
                   fontSize: 10,

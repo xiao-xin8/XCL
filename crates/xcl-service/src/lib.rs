@@ -55,6 +55,8 @@ pub mod terrain;
 pub mod skin;
 pub mod speed;
 pub mod storage;
+pub mod texture_source;
+pub mod thumb_cache;
 pub mod update;
 pub mod version_admin;
 pub mod version_settings;

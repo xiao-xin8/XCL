@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"golang.org/x/crypto/argon2"
+	"golang.org/x/crypto/bcrypt"
 )
 
 // 密码哈希参数。
@@ -51,7 +52,21 @@ func HashPassword(password string) (string, error) {
 
 // VerifyPassword 校验密码。哈希串损坏或算法不认识时返回 ErrBadHashFormat，
 // 调用方应当把它当服务端故障处理（记日志），而不是当「密码错」。
+//
+// 支持两种格式：
+//   - argon2id（我们自己的）
+//   - bcrypt `$2a$/$2b$/$2y$`（从旧站点迁过来的账号）
+//
+// bcrypt 只读不写：验证通过后调用方应该用 NeedsRehash 判断并重算成 argon2id。
+// 这样迁移时不需要强制改密，而新哈希会随着每次登录自然换掉。
 func VerifyPassword(encoded, password string) error {
+	if isBcrypt(encoded) {
+		if err := bcrypt.CompareHashAndPassword([]byte(encoded), []byte(password)); err != nil {
+			return ErrBadCredentials
+		}
+		return nil
+	}
+
 	parts := strings.Split(encoded, "$")
 	// ["", "argon2id", "v=19", "m=...,t=...,p=...", salt, hash]
 	if len(parts) != 6 || parts[1] != "argon2id" {
@@ -90,8 +105,10 @@ func VerifyPassword(encoded, password string) error {
 // ---------- 输入规则 ----------
 
 const (
+	// 用户名长度上限 16、字符集 [A-Za-z0-9_]：不是随便定的，是 Minecraft 的玩家名规则。
+	// 单角色模型下账号名就是玩家名，放宽到这里就会出现「注册成功但进不了服」的账号。
 	UsernameMinLen = 3
-	UsernameMaxLen = 20
+	UsernameMaxLen = 16
 	PasswordMinLen = 8
 	// PasswordMaxLen 不是安全需要，是 argon2 的开销：超长输入会让单次哈希变慢，
 	// 有人拿 1MB 密码打登录接口就能把 CPU 拖死。
@@ -99,15 +116,18 @@ const (
 )
 
 var (
-	ErrUsernameShape = fmt.Errorf("用户名要 %d~%d 个字符，只能用字母、数字、下划线、短横线", UsernameMinLen, UsernameMaxLen)
+	ErrUsernameShape = fmt.Errorf("用户名要 %d~%d 个字符，只能用字母、数字、下划线", UsernameMinLen, UsernameMaxLen)
 	ErrPasswordShape = fmt.Errorf("密码要 %d~%d 个字符", PasswordMinLen, PasswordMaxLen)
 )
 
 // ValidateUsername 检查用户名。
 //
-// 只允许 ASCII 的字母数字和 _ -：中文用户名在日志、命令行参数、邀请好友时
-// 都会引入编码问题，而且极易和别的名字「看起来一样」（同形字），
-// 封号时容易封错人。
+// 规则必须和 Minecraft 的玩家名一致：3~16 位 [A-Za-z0-9_]。
+// 单角色模型下账号名就是玩家名，多一个字符、多一个短横线，进服时就会被拒，
+// 而那种失败发生在游戏客户端里，排查成本极高 —— 所以在注册这一步就挡住。
+//
+// 只允许 ASCII：中文名在日志、命令行、邀请好友时会引入编码问题，
+// 而且极易出现「看起来一样」的同形字，封号容易封错人。
 func ValidateUsername(name string) error {
 	if len(name) < UsernameMinLen || len(name) > UsernameMaxLen {
 		return ErrUsernameShape
@@ -117,12 +137,28 @@ func ValidateUsername(name string) error {
 		case r >= 'a' && r <= 'z',
 			r >= 'A' && r <= 'Z',
 			r >= '0' && r <= '9',
-			r == '_', r == '-':
+			r == '_':
 		default:
 			return ErrUsernameShape
 		}
 	}
 	return nil
+}
+
+// ---------- 迁移用：识别旧哈希 ----------
+
+func isBcrypt(encoded string) bool {
+	return strings.HasPrefix(encoded, "$2a$") ||
+		strings.HasPrefix(encoded, "$2b$") ||
+		strings.HasPrefix(encoded, "$2y$")
+}
+
+// NeedsRehash 判断这个哈希是否该换成当前算法。
+//
+// 目前只有一种情况：bcrypt（迁移来的）。argon2 参数将来调大时也可以在这里加判断，
+// 但必须确认「老参数验证仍能过」，否则会把所有人都锁在门外。
+func NeedsRehash(encoded string) bool {
+	return isBcrypt(encoded)
 }
 
 // ValidatePassword 只检查长度。

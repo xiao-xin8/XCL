@@ -26,6 +26,8 @@ pub const RELAY_ENDPOINT: &str = baked::RELAY;
 pub const CONNECT_MANIFEST_ENDPOINT: &str = baked::CONNECT_MANIFEST;
 pub const ACCOUNT_SERVER_ENDPOINT: &str = baked::ACCOUNT_SERVER;
 pub const UPDATE_MANIFEST_ENDPOINT: &str = baked::UPDATE_MANIFEST;
+pub const SITE_GAME_ENDPOINT: &str = baked::SITE_GAME;
+pub const SITE_HOME_ENDPOINT: &str = baked::SITE_HOME;
 /// 微软登录用的 Azure 应用 client id。空串 = 这个构建没有微软登录。
 pub const MSA_CLIENT_ID: &str = baked::MSA_CLIENT_ID;
 
@@ -36,6 +38,12 @@ pub const CURRENT_SCHEMA: u32 = 1;
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
     pub schema_version: u32,
+    /// 微软登录用的 Azure 应用 id，由界面上自己填。
+    ///
+    /// 空串 = 用构建期烘进二进制的那份（`bake.toml [msa] clientId`，
+    /// 目前是空的）。放在第一个表字段之前是硬约束：TOML 里顶层标量
+    /// 必须排在所有表前面，否则序列化会报 ValueAfterTable。
+    pub msa_client_id: String,
     pub mirror: MirrorConfig,
     pub download: DownloadConfig,
     pub java: JavaConfig,
@@ -50,6 +58,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             schema_version: CURRENT_SCHEMA,
+            msa_client_id: String::new(),
             mirror: MirrorConfig::default(),
             download: DownloadConfig::default(),
             java: JavaConfig::default(),
@@ -310,10 +319,18 @@ pub struct DownloadConfig {
     /// 引擎里是 `attempts_per_url = retries + 1`。默认 1 = 最多试两次：
     /// 多试几次能盖住偶发的 403/连接重置，再多只是让坏地址拖时间。
     pub retries: u32,
+    /// 整轮下载结束后，失败文件自动补跑几轮。
+    ///
+    /// 和 `retries` 不同：`retries` 是单个地址内部的尝试，这里是一轮全部
+    /// 文件跑完后，只拿 `failed_items` 再跑。0 = 关闭。
+    pub auto_retry_rounds: u32,
 }
 
 /// 重试次数上限。再高对坏地址只是白等。
 pub const MAX_RETRIES: u32 = 10;
+
+/// 整轮补跑上限。失败项通常不是很多，再往上加只是让坏源多拖时间。
+pub const MAX_AUTO_RETRY_ROUNDS: u32 = 5;
 
 /// 单文件分片连接数默认值，见 `DownloadConfig::split_connections` 的注释。
 pub const SPLIT_CONNECTIONS: u32 = 16;
@@ -353,6 +370,7 @@ impl Default for DownloadConfig {
             split_connections: SPLIT_CONNECTIONS,
             split_total_connections: SPLIT_TOTAL_CONNECTIONS,
             retries: 1,
+            auto_retry_rounds: 1,
         }
     }
 }
@@ -605,6 +623,10 @@ impl Config {
         // 0 是「自动」，不是非法值，所以只夹上限
         self.download.concurrency = self.download.concurrency.min(MAX_CONCURRENCY);
         self.download.retries = self.download.retries.min(MAX_RETRIES);
+        self.download.auto_retry_rounds = self
+            .download
+            .auto_retry_rounds
+            .min(MAX_AUTO_RETRY_ROUNDS);
         self.launch.memory_mb = self
             .launch
             .memory_mb
@@ -695,6 +717,10 @@ pub struct UiConfig {
     /// 有人只拿它当离线启动器，多一个页签就是多一份噪音。关掉只是不显示，
     /// 已经装好的联机组件不会被删，重新打开还在。
     pub show_connect_tab: bool,
+    /// 是否在顶部显示「账号」页签。
+    ///
+    /// 和联机页签一样：关掉只是不显示，XCL 登录态与账号数据都不动。
+    pub show_account_tab: bool,
     /// 首页最后选中的版本 id（空串 = 还没选过）。
     ///
     /// 只解决「切回首页还停在上次那个」，不是启动记录 —— 别拿它当
@@ -795,6 +821,7 @@ impl Default for UiConfig {
             window_width: 1180,
             window_height: 760,
             show_connect_tab: true,
+            show_account_tab: true,
             // 空串 = 还没选过，首页回退到列表第一个
             selected_version: String::new(),
         }
@@ -819,6 +846,7 @@ mod tests {
         assert_eq!(cfg.ui.window_width, 1180);
         // 重试 1 次 = 最多试两次，和之前的写死值一致
         assert_eq!(cfg.download.retries, 1);
+        assert_eq!(cfg.download.auto_retry_rounds, 1);
         assert_eq!(cfg.launch.priority, ProcessPriority::Normal);
         assert!(!cfg.launch.high_perf_gpu);
         assert_eq!(cfg.log.level, LogLevel::Warn);
@@ -847,7 +875,10 @@ mod tests {
     fn retries_are_clamped() {
         let mut cfg = Config::default();
         cfg.download.retries = 99;
-        assert_eq!(cfg.normalized().download.retries, MAX_RETRIES);
+        cfg.download.auto_retry_rounds = 99;
+        let cfg = cfg.normalized();
+        assert_eq!(cfg.download.retries, MAX_RETRIES);
+        assert_eq!(cfg.download.auto_retry_rounds, MAX_AUTO_RETRY_ROUNDS);
     }
 
     #[test]
@@ -962,6 +993,19 @@ mod tests {
         assert_eq!(back.update.force_version, "0.2.0");
         assert_eq!(back.update.force_changelog.len(), 2);
         assert!(text.contains("forceVersion"));
+    }
+
+    #[test]
+    fn msa_client_id_roundtrips_and_stays_before_tables() {
+        let mut cfg = Config::default();
+        cfg.msa_client_id = "abc-123".into();
+        let text = toml::to_string(&cfg).unwrap();
+        // 顶层标量必须排在第一个表之前，否则 TOML 序列化会报 ValueAfterTable
+        let key_at = text.find("msaClientId").expect("配置里应当有 msaClientId");
+        let table_at = text.find('[').expect("至少有一个表");
+        assert!(key_at < table_at, "msaClientId 必须排在所有表之前");
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.msa_client_id, "abc-123");
     }
 
     #[test]

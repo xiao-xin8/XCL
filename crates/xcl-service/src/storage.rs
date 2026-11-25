@@ -104,7 +104,7 @@ impl AppState {
             CacheEntry {
                 kind: "skin",
                 label: "皮肤",
-                desc: "地址索引与位图",
+                desc: "地址索引、位图与列表缩略图",
                 bytes: dir_size(&layout.skin_cache_dir()),
             },
             CacheEntry {

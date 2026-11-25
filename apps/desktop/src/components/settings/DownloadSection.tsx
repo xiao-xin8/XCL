@@ -202,6 +202,17 @@ export default function DownloadSection(props: {
           unit="次"
           width={120}
         />
+
+        <NumberRow
+          title="失败文件自动补跑"
+          desc="一轮下载结束后，只把失败的文件再跑几轮。0 = 关闭。"
+          value={download.autoRetryRounds}
+          min={0}
+          max={5}
+          onChange={(next) => patch({ download: { autoRetryRounds: next } })}
+          unit="轮"
+          width={120}
+        />
       </SettingGroup>
 
       <SettingGroup

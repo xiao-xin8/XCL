@@ -52,6 +52,13 @@ export default function UiSection(props: {
           checked={ui.showConnectTab}
           onChange={(next) => patch({ ui: { showConnectTab: next } })}
         />
+
+        <SwitchRow
+          title="显示「账号」页签"
+          desc="关掉之后顶部不再出现账号入口，XCL 登录态和账号数据都不动。下次启动生效。"
+          checked={ui.showAccountTab}
+          onChange={(next) => patch({ ui: { showAccountTab: next } })}
+        />
       </SettingGroup>
 
       <SettingGroup title="窗口" desc="关掉窗口之后想怎样。">

@@ -14,6 +14,7 @@ import { setAppearance } from "../../lib/appearance";
 import { copyText } from "../../lib/clipboard";
 import type { ConfigPatch } from "../../lib/config";
 import { toAppError, type AppConfig, type SystemJava, type TrimReport, type UnusedReport } from "../../lib/types";
+import { forgetThumbCache } from "../../lib/skinThumb";
 import { useToast } from "../Toast";
 import Loading from "../Loading";
 import SettingGroup from "./SettingGroup";
@@ -198,6 +199,9 @@ export default function AdvancedSection(props: {
             })();
           }, 1200);
         } else {
+          // 皮肤缓存里也有外观列表的缩略图：盘上删了，内存里那份也得跟着丢，
+          // 否则再进外观页还是满屏旧图，看着就像没清。
+          if (kind === "skin" || kind === "all") forgetThumbCache();
           await loadCache();
           toast("缓存已清理", "success");
         }

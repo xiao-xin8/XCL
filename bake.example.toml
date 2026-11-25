@@ -16,6 +16,12 @@ accountServer = ""
 [update]
 manifestUrl = ""
 
+[site]
+# 站点根（皮肤/披风商店的清单与图片）
+game = ""
+# 启动器官网（关于页的「官网」链接）
+home = ""
+
 [msa]
 # 微软登录的应用 client id（Azure 应用注册的 Application (client) ID）。
 # 留空则这个构建不提供微软登录，其余功能照常。

@@ -72,14 +72,34 @@ impl AccountView {
     }
 }
 
-/// 落盘的账号。只有这几个字段，别往里加密码之类的东西——
+/// 账号详情页用的完整资料。只放能安全展示给前端的字段，不含令牌。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileView {
+    pub id: i64,
+    pub uuid: String,
+    pub username: String,
+    pub email: String,
+    /// 注册时间（Unix 秒）
+    pub created_at: i64,
+    /// 上次登录时间（Unix 秒）
+    pub last_login_at: i64,
+}
+
+/// 落盘的会话缓存。只有这几个字段，别往里加密码之类的东西——
 /// 密码只在登录那一次过内存，本地一个字节都不留。
+///
+/// 权威在云端：账号资料（用户名、UUID、邮箱、注册时间）一律以
+/// `GET /v1/auth/me` 为准；这里的 `username` / `user_id` 只是登录响应的
+/// 快照，供联机页等「先显示个名字」用，界面不要拿它兜底当资料。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct Stored {
     token: String,
     expires_at: i64,
+    /// 缓存：资料以 `/v1/auth/me` 为准。
     user_id: i64,
+    /// 缓存：资料以 `/v1/auth/me` 为准。
     username: String,
     /// 服务端下发的桥接地址（`host:port`）。
     ///
@@ -102,9 +122,18 @@ struct SessionResponse {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct UserResponse {
     id: i64,
     username: String,
+    #[serde(default)]
+    uuid: String,
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    created_at: i64,
+    #[serde(default)]
+    last_login_at: i64,
 }
 
 /// 服务端的错误体。
@@ -154,6 +183,62 @@ pub fn token(state: &AppState) -> Option<String> {
     (stored.expires_at > now()).then_some(stored.token)
 }
 
+/// 用当前会话换来的 MC 外置登录令牌。
+#[derive(Debug, Clone)]
+pub struct IssuedYgg {
+    pub access_token: String,
+    pub client_token: String,
+    pub uuid: String,
+    pub name: String,
+}
+
+/// 服务端 `/v1/auth/yggdrasil` 的返回体。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct YggIssueResponse {
+    access_token: String,
+    client_token: String,
+    selected_profile: YggIssueProfile,
+}
+
+#[derive(Debug, Deserialize)]
+struct YggIssueProfile {
+    id: String,
+    name: String,
+}
+
+/// 拿当前会话直接换一张 MC 令牌（不需要密码）。
+///
+/// 用途是把 XCL 账号当游戏账号：会话有效就证明身份，服务端直接签。
+/// 所以启动器本地不需要留密码 —— 丢的只是「拿令牌的权利」，
+/// 联机会话本身过期了，重新登录一次就又能换。
+pub async fn issue_ygg_token(state: &AppState) -> Result<IssuedYgg, AppError> {
+    let token = token(state).ok_or_else(|| {
+        AppError::new(
+            xcl_core::ErrorCode::Unauthorized,
+            "还没有登录 XCL 账号",
+            "登录之后才能创建游戏身份",
+        )
+        .with_hint("在联机页登录，或用「添加账号 → 第三方账号」填自家认证地址")
+    })?;
+    let url = format!("{}/v1/auth/yggdrasil", require_server()?);
+    let resp = client()
+        .post(&url)
+        .timeout(TIMEOUT)
+        .bearer_auth(&token)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .map_err(|err| network_error("获取游戏令牌", err))?;
+    let issued: YggIssueResponse = parse_json(resp).await?;
+    Ok(IssuedYgg {
+        access_token: issued.access_token,
+        client_token: issued.client_token,
+        uuid: issued.selected_profile.id,
+        name: issued.selected_profile.name,
+    })
+}
+
 // ---------- 登录 / 注册 / 登出 ----------
 
 /// 登录。
@@ -165,55 +250,135 @@ pub async fn login(state: &AppState, username: &str, password: &str) -> Result<A
         "deviceName": device_name(),
     });
     let resp = post("auth/login", body, None).await?;
-    finish_login(state, resp)
+    let view = finish_login(state, resp)?;
+    sync_xcl_account(state).await;
+    Ok(view)
 }
 
-/// 注册。会先领一道人机验证题、算完再提交。
+/// 注册。先拿验证码那一步单独发（`send_email_code`），这里只负责把
+/// 用户名 / 密码 / 邮箱 / 验证码一起交给服务端。
+///
+/// 人机验证由后端自己算：领题 → 解出 nonce → 一起提交，前端看不到这层。
 pub async fn register(
     state: &AppState,
     username: &str,
     password: &str,
+    email: &str,
+    code: &str,
 ) -> Result<AccountView, AppError> {
     let (username, password) = check_credentials(username, password, true)?;
-
-    let challenge = get_challenge().await?;
-    let proof = match challenge.provider.as_str() {
-        "pow" => {
-            let text = challenge.challenge.clone().ok_or_else(|| {
-                AppError::parse("人机验证异常", "服务端没有下发挑战，请稍后重试")
-            })?;
-            let bits = challenge.difficulty.unwrap_or(20);
-            // 算题是纯 CPU 循环，必须挪出 async 线程，否则整个后端在这一秒里没法响应别的命令
-            let nonce = tokio::task::spawn_blocking(move || solve_pow(&text, bits))
-                .await
-                .map_err(|err| AppError::parse("人机验证失败", err.to_string()))??;
-            serde_json::json!({ "provider": "pow", "challenge": challenge.challenge, "nonce": nonce })
-        }
-        "turnstile" => {
-            // 服务端配了 Cloudflare 人机验证。WebView 里能不能加载 widget 还没验过，
-            // 现在明确提示，而不是转圈到超时。
-            return Err(AppError::unsupported(
-                "需要完成人机验证",
-                "当前服务器要求 Cloudflare 人机验证，客户端还没接这一步",
-            )
-            .with_hint("请让管理员先关闭 Turnstile，或改用网页完成注册"));
-        }
-        other => {
-            return Err(AppError::parse(
-                "人机验证异常",
-                format!("服务端返回了不认识的验证方式「{other}」"),
-            ));
-        }
-    };
+    let email = check_email(email)?;
+    let code = check_code(code)?;
+    let proof = captcha_proof().await?;
 
     let body = serde_json::json!({
         "username": username,
         "password": password,
+        "email": email,
+        "emailCode": code,
         "deviceName": device_name(),
         "captcha": proof,
     });
     let resp = post("auth/register", body, None).await?;
-    finish_login(state, resp)
+    let view = finish_login(state, resp)?;
+    sync_xcl_account(state).await;
+    Ok(view)
+}
+
+/// 发一封验证码邮件。`purpose` 是 `register` 或 `reset`。
+///
+/// 服务端对「发不发」有自己的判断（已注册的邮箱不发注册码），
+/// 所以这里成功只代表「请求被接受」，不代表邮件一定到。
+pub async fn send_email_code(email: &str, purpose: &str) -> Result<(), AppError> {
+    let email = check_email(email)?;
+    let proof = captcha_proof().await?;
+    post_ok(
+        "auth/email/code",
+        serde_json::json!({ "email": email, "purpose": purpose, "captcha": proof }),
+    )
+    .await
+}
+
+/// 用邮箱验证码重置密码。不登录也能调 —— 这正是「找回密码」。
+pub async fn reset_password(email: &str, code: &str, password: &str) -> Result<(), AppError> {
+    let email = check_email(email)?;
+    let code = check_code(code)?;
+    if password.chars().count() < 8 {
+        return Err(AppError::validation("密码太短", "至少 8 个字符")
+            .with_hint("忘记密码时也只能用这种方式重设，别设太简单的"));
+    }
+    if password.chars().count() > 128 {
+        return Err(AppError::validation("密码太长", "最多 128 个字符"));
+    }
+    post_ok(
+        "auth/password/reset",
+        serde_json::json!({ "email": email, "code": code, "password": password }),
+    )
+    .await
+}
+
+/// 已登录状态下改密码（`POST /v1/auth/password`，Bearer）。
+///
+/// 服务端会作废「除本次之外」的全部登录态：当前这台不受影响，别的设备上
+/// 的旧令牌立刻失效；MC 外置登录令牌会被全清。改完不需要重新登录。
+pub async fn change_password(
+    state: &AppState,
+    old_password: &str,
+    new_password: &str,
+) -> Result<(), AppError> {
+    if old_password.is_empty() {
+        return Err(AppError::validation("请输入当前密码", "用来确认这次修改是本人操作"));
+    }
+    if new_password.chars().count() < 8 {
+        return Err(AppError::validation("新密码太短", "至少 8 个字符"));
+    }
+    if new_password.chars().count() > 128 {
+        return Err(AppError::validation("新密码太长", "最多 128 个字符"));
+    }
+    if old_password == new_password {
+        return Err(AppError::validation("新密码和原密码一样", "换一个没在用的密码"));
+    }
+
+    let (base, token) = token_or_err(state, "修改密码")?;
+    let resp = client()
+        .post(format!("{base}/v1/auth/password"))
+        .timeout(TIMEOUT)
+        .bearer_auth(token)
+        .json(&serde_json::json!({
+            "oldPassword": old_password,
+            "newPassword": new_password,
+        }))
+        .send()
+        .await
+        .map_err(|err| network_error("修改密码", err))?;
+
+    match resp.status().as_u16() {
+        401 => {
+            remove_file(state);
+            crate::auth::forget_xcl_account(state);
+            Err(AppError::new(
+                xcl_core::ErrorCode::Unauthorized,
+                "登录已经失效",
+                "重新登录一次就能修改密码",
+            ))
+        }
+        // 改密接口的 403 只有「原密码不对」这一种
+        403 => Err(AppError::validation("原密码不对", "请重新输入当前正在使用的密码")),
+        _ => {
+            let _: serde_json::Value = parse_json(resp).await?;
+            Ok(())
+        }
+    }
+}
+
+/// 登录态变化后把 XCL 账号同步出来（登录后要有、登出后要没）。
+///
+/// 失败只记日志：联机登录本身已经成功了，不该因为游戏身份没长出来就报错 ——
+/// 下次打开账号页还会再同步一次。
+async fn sync_xcl_account(state: &AppState) {
+    if let Err(err) = crate::auth::sync_xcl_account(state).await {
+        tracing::warn!(error = %err, "同步 XCL 账号失败");
+    }
 }
 
 /// 登出。即使服务端拒绝也要把本地清掉 —— 意图是「不再登录」，
@@ -226,6 +391,8 @@ pub async fn logout(state: &AppState) -> Result<(), AppError> {
         let _ = post_empty("auth/logout", &stored.token).await;
     }
     remove_file(state);
+    // 账号跟着登录态走：登出了就不该还能拿它启动
+    crate::auth::forget_xcl_account(state);
     Ok(())
 }
 
@@ -238,12 +405,17 @@ pub async fn refresh(state: &AppState) -> Result<AccountView, AppError> {
     };
     let resp = post("auth/refresh", serde_json::json!({}), Some(&stored.token)).await;
     match resp {
-        Ok(resp) => finish_login(state, resp),
+        Ok(resp) => {
+            let view = finish_login(state, resp)?;
+            sync_xcl_account(state).await;
+            Ok(view)
+        }
         Err(err) => {
             // 401 说明会话真没了（被封、别处退出、过期），本地必须跟着清；
             // 网络失败则保留本地令牌，下次还能用。
             if err.code == xcl_core::ErrorCode::Unauthorized {
                 remove_file(state);
+                crate::auth::forget_xcl_account(state);
                 return Ok(AccountView::signed_out(server()));
             }
             Err(err)
@@ -269,6 +441,7 @@ pub async fn check(state: &AppState) -> Result<AccountView, AppError> {
     // 本地已经过期就不必出网，直接当作没登录
     if stored.expires_at <= now() {
         remove_file(state);
+        crate::auth::forget_xcl_account(state);
         return Ok(AccountView::signed_out(server()));
     }
 
@@ -283,6 +456,7 @@ pub async fn check(state: &AppState) -> Result<AccountView, AppError> {
 
     if resp.status().as_u16() == 401 {
         remove_file(state);
+        crate::auth::forget_xcl_account(state);
         return Ok(AccountView::signed_out(server()));
     }
 
@@ -297,6 +471,9 @@ pub async fn check(state: &AppState) -> Result<AccountView, AppError> {
         }
     }
 
+    // 登录态确认有效，顺手把 XCL 账号对齐一次（老版本升级上来的缺这条）
+    sync_xcl_account(state).await;
+
     Ok(AccountView {
         signed_in: true,
         username: Some(user.username),
@@ -304,6 +481,465 @@ pub async fn check(state: &AppState) -> Result<AccountView, AppError> {
         expires_at: stored.expires_at,
         server: server(),
     })
+}
+
+/// 账号详情页：读完整资料（`/v1/auth/me`），只展示，不续期。
+///
+/// 只有 401 才清本地登录态；网络失败保留令牌，界面显示错误让玩家重试。
+pub async fn profile(state: &AppState) -> Result<ProfileView, AppError> {
+    let Some(stored) = read_stored(state) else {
+        return Err(AppError::new(
+            xcl_core::ErrorCode::Unauthorized,
+            "还没有登录 XCL 账号",
+            "登录之后才能查看账号资料",
+        ));
+    };
+    let url = format!("{}/v1/auth/me", require_server()?);
+    let resp = client()
+        .get(&url)
+        .timeout(TIMEOUT)
+        .bearer_auth(&stored.token)
+        .send()
+        .await
+        .map_err(|err| network_error("读取账号资料", err))?;
+    if resp.status().as_u16() == 401 {
+        remove_file(state);
+        crate::auth::forget_xcl_account(state);
+        return Err(AppError::new(
+            xcl_core::ErrorCode::Unauthorized,
+            "登录已经失效",
+            "重新登录一次就能继续查看账号资料",
+        ));
+    }
+    let user: UserResponse = parse_json(resp).await?;
+    Ok(ProfileView {
+        id: user.id,
+        uuid: user.uuid,
+        username: user.username,
+        email: user.email,
+        created_at: user.created_at,
+        last_login_at: user.last_login_at,
+    })
+}
+
+/// 账号维度的游戏服统计（`/v1/account/server-stats`）。
+///
+/// 直接透传服务端的 JSON：`stats` 是以服务器 id 为键的动态对象，
+/// 再叠一个 `total` 汇总，强类型反而累赘。前端按官网那套结构渲染。
+/// 只有 401 才清本地登录态；网络失败保留令牌，界面给重试入口。
+pub async fn server_stats(state: &AppState) -> Result<serde_json::Value, AppError> {
+    let Some(stored) = read_stored(state) else {
+        return Err(AppError::new(
+            xcl_core::ErrorCode::Unauthorized,
+            "还没有登录 XCL 账号",
+            "登录之后才能查看游戏服数据",
+        ));
+    };
+    let url = format!("{}/v1/account/server-stats", require_server()?);
+    let resp = client()
+        .get(&url)
+        .timeout(TIMEOUT)
+        .bearer_auth(&stored.token)
+        .send()
+        .await
+        .map_err(|err| network_error("读取服务器数据", err))?;
+    if resp.status().as_u16() == 401 {
+        remove_file(state);
+        crate::auth::forget_xcl_account(state);
+        return Err(AppError::new(
+            xcl_core::ErrorCode::Unauthorized,
+            "登录已经失效",
+            "重新登录一次就能继续查看游戏服数据",
+        ));
+    }
+    parse_json(resp).await
+}
+
+// ---------- 外观：皮肤 / 披风 / 头像 / 素材库 ----------
+//
+// 这些接口都在 xcld（`/v1/account/*`），和官网角色页共用同一份实现。
+// 上传走 multipart，这里手工拼 body —— 只为不把 `reqwest` 的 `multipart`
+// feature 打开（那会牵动整条依赖重新编译）。
+
+/// `GET /v1/account/appearance` 的返回。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppearanceView {
+    pub id: String,
+    pub name: String,
+    /// `default` | `slim`
+    pub model: String,
+    pub skin_url: String,
+    pub cape_url: String,
+    pub avatar_url: String,
+    #[serde(default)]
+    pub avatar_hash: String,
+}
+
+/// 素材库条目（`/v1/account/textures`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextureView {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub name: String,
+    pub public: i64,
+    pub created_at: i64,
+    pub url: String,
+}
+
+/// 当前账号的外观。
+pub async fn appearance(state: &AppState) -> Result<AppearanceView, AppError> {
+    let (base, token) = token_or_err(state, "读取外观")?;
+    let req = client()
+        .get(format!("{base}/v1/account/appearance"))
+        .bearer_auth(token);
+    authed_json(state, req, "读取外观").await
+}
+
+/// 上传皮肤 / 披风。`kind` = `skin`|`cape`，`model` = `default`|`slim`；
+/// `remove=true` 时卸下，不读文件。
+pub async fn upload_skin(
+    state: &AppState,
+    path: &str,
+    kind: &str,
+    model: &str,
+    remove: bool,
+) -> Result<serde_json::Value, AppError> {
+    let (base, token) = token_or_err(state, "上传外观")?;
+    let kind = if kind == "cape" { "cape" } else { "skin" };
+    let model = if model == "slim" { "slim" } else { "default" };
+
+    let mut fields = vec![("type", kind.to_string()), ("model", model.to_string())];
+    let data;
+    if remove {
+        fields.push(("remove", "1".to_string()));
+        data = None;
+    } else {
+        data = Some(read_local_file(path, "皮肤图片")?);
+    }
+    let (content_type, body) = multipart_body(&fields, data.as_deref(), "upload.png", "image/png");
+    let req = client()
+        .post(format!("{base}/v1/account/skin"))
+        .bearer_auth(token)
+        .header(reqwest::header::CONTENT_TYPE, content_type)
+        .body(body);
+    authed_json(state, req, "上传外观").await
+}
+
+/// 卸下皮肤 / 披风（复位成默认）。走 `/v1/account/skin` 的 `remove=1`。
+pub async fn remove_texture(state: &AppState, kind: &str) -> Result<(), AppError> {
+    let (base, token) = token_or_err(state, "复位外观")?;
+    let kind = if kind == "cape" { "cape" } else { "skin" };
+    let (content_type, body) = multipart_body(&[("type", kind.to_string()), ("remove", "1".to_string())], None, "upload.png", "image/png");
+    let req = client()
+        .post(format!("{base}/v1/account/skin"))
+        .bearer_auth(token)
+        .header(reqwest::header::CONTENT_TYPE, content_type)
+        .body(body);
+    let _: serde_json::Value = authed_json(state, req, "复位外观").await?;
+    Ok(())
+}
+
+/// 上传头像（`POST /v1/account/avatar`，字段只有 file）。
+pub async fn upload_avatar(state: &AppState, path: &str) -> Result<serde_json::Value, AppError> {
+    let data = read_local_file(path, "头像图片")?;
+    upload_avatar_bytes(state, &data).await
+}
+
+/// 上传头像（字节版）：前端压缩成 WebP 后直接传，避免原图几 MB 白占带宽。
+pub async fn upload_avatar_bytes(
+    state: &AppState,
+    data: &[u8],
+) -> Result<serde_json::Value, AppError> {
+    if data.is_empty() {
+        return Err(AppError::validation("文件是空的", "请重新选择一张图片"));
+    }
+    if data.len() > 8 << 20 {
+        return Err(AppError::validation("图片太大", "图片不要超过 8 MB"));
+    }
+    let (base, token) = token_or_err(state, "上传头像")?;
+    let (content_type, body) = multipart_body(&[], Some(data), "avatar.webp", "image/webp");
+    let req = client()
+        .post(format!("{base}/v1/account/avatar"))
+        .bearer_auth(token)
+        .header(reqwest::header::CONTENT_TYPE, content_type)
+        .body(body);
+    authed_json(state, req, "上传头像").await
+}
+
+/// 素材库列表。`scope` = `mine`|`public`，`kind` = `skin`|`cape`。
+pub async fn textures(
+    state: &AppState,
+    kind: &str,
+    scope: &str,
+) -> Result<Vec<TextureView>, AppError> {
+    let (base, token) = token_or_err(state, "读取素材库")?;
+    let kind = if kind == "cape" { "cape" } else { "skin" };
+    let query = if scope == "public" { "&scope=public" } else { "" };
+    let req = client()
+        .get(format!(
+            "{base}/v1/account/textures?type={kind}{query}"
+        ))
+        .bearer_auth(token);
+    #[derive(Deserialize)]
+    struct Wrap {
+        #[serde(default)]
+        textures: Vec<TextureView>,
+    }
+    let wrap: Wrap = authed_json(state, req, "读取素材库").await?;
+    Ok(wrap.textures)
+}
+
+/// 上传素材到素材库。`public=true` 会公开（有积分奖励）。
+pub async fn upload_texture(
+    state: &AppState,
+    path: &str,
+    kind: &str,
+    name: &str,
+    public: bool,
+) -> Result<serde_json::Value, AppError> {
+    let data = read_local_file(path, "素材图片")?;
+    upload_texture_bytes(state, &data, kind, name, public).await
+}
+
+/// 上传素材（字节版）：皮肤/披风原图直传，前端不做缩放。与路径版等价，
+/// 只是字节由前端读入后传过来（Tauri 传 Vec<u8>，不必再在 Rust 侧弹框读盘）。
+pub async fn upload_texture_bytes(
+    state: &AppState,
+    data: &[u8],
+    kind: &str,
+    name: &str,
+    public: bool,
+) -> Result<serde_json::Value, AppError> {
+    if data.is_empty() {
+        return Err(AppError::validation("文件是空的", "请重新选择一张图片"));
+    }
+    if data.len() > 8 << 20 {
+        return Err(AppError::validation("图片太大", "图片不要超过 8 MB"));
+    }
+    let (base, token) = token_or_err(state, "上传素材")?;
+    let kind = if kind == "cape" { "cape" } else { "skin" };
+    let mut fields = vec![("type", kind.to_string())];
+    if !name.trim().is_empty() {
+        fields.push(("name", name.trim().to_string()));
+    }
+    if public {
+        fields.push(("public", "1".to_string()));
+    }
+    let (content_type, body) = multipart_body(&fields, Some(data), "upload.png", "image/png");
+    let req = client()
+        .post(format!("{base}/v1/account/textures"))
+        .bearer_auth(token)
+        .header(reqwest::header::CONTENT_TYPE, content_type)
+        .body(body);
+    authed_json(state, req, "上传素材").await
+}
+
+/// 穿上一份素材（等价于上传，只是文件已在库里）。
+pub async fn equip_texture(state: &AppState, id: &str, model: &str) -> Result<(), AppError> {
+    let (base, token) = token_or_err(state, "更换外观")?;
+    let model = if model == "slim" { "slim" } else { "default" };
+    let req = client()
+        .post(format!("{base}/v1/account/textures/equip"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "id": id, "model": model }));
+    let _: serde_json::Value = authed_json(state, req, "更换外观").await?;
+    Ok(())
+}
+
+/// 已购的皮肤 / 披风 id 列表（站点预置素材）。
+pub async fn owned(state: &AppState, kind: &str) -> Result<Vec<String>, AppError> {
+    let (base, token) = token_or_err(state, "读取已购")?;
+    let key = if kind == "cape" { "capes" } else { "skins" };
+    let req = client()
+        .get(format!("{base}/v1/account/{key}"))
+        .bearer_auth(token);
+    #[derive(Deserialize)]
+    struct Wrap {
+        #[serde(default)]
+        skins: Vec<String>,
+        #[serde(default)]
+        capes: Vec<String>,
+    }
+    let wrap: Wrap = authed_json(state, req, "读取已购").await?;
+    Ok(if key == "capes" { wrap.capes } else { wrap.skins })
+}
+
+/// 记录一份已购素材，返回最新的已购列表。
+pub async fn own(state: &AppState, kind: &str, id: &str) -> Result<Vec<String>, AppError> {
+    let (base, token) = token_or_err(state, "保存已购")?;
+    let key = if kind == "cape" { "capes" } else { "skins" };
+    let req = client()
+        .post(format!("{base}/v1/account/{key}/own"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "id": id }));
+    #[derive(Deserialize)]
+    struct Wrap {
+        #[serde(default)]
+        skins: Vec<String>,
+        #[serde(default)]
+        capes: Vec<String>,
+    }
+    let wrap: Wrap = authed_json(state, req, "保存已购").await?;
+    Ok(if key == "capes" { wrap.capes } else { wrap.skins })
+}
+
+/// 按 URL 设置皮肤 / 披风。用于站点静态素材（不在素材库里、没有素材 id）。
+///
+/// 读是直连下载，写走一次 multipart 上传 —— 服务端必须拿到文件本体，
+/// 这一步没有「只给 URL」的接口。
+pub async fn apply_texture_url(
+    state: &AppState,
+    url: &str,
+    kind: &str,
+    model: &str,
+) -> Result<(), AppError> {
+    let (base, token) = token_or_err(state, "更换外观")?;
+    let kind = if kind == "cape" { "cape" } else { "skin" };
+    let model = if model == "slim" { "slim" } else { "default" };
+    let data = fetch_bytes(url).await?;
+    let fields = vec![("type", kind.to_string()), ("model", model.to_string())];
+    let (content_type, body) = multipart_body(&fields, Some(data.as_slice()), "upload.png", "image/png");
+    let req = client()
+        .post(format!("{base}/v1/account/skin"))
+        .bearer_auth(token)
+        .header(reqwest::header::CONTENT_TYPE, content_type)
+        .body(body);
+    let _: serde_json::Value = authed_json(state, req, "更换外观").await?;
+    Ok(())
+}
+
+/// 把当前外观下载成 3D 预览需要的 base64（前端 SkinViewer3D 直接吃）。
+pub async fn skin_render(state: &AppState) -> Result<crate::skin::SkinRender, AppError> {
+    let app = appearance(state).await?;
+    let model = if app.model == "slim" {
+        crate::skin::SkinModel::Slim
+    } else {
+        crate::skin::SkinModel::Default
+    };
+    if app.skin_url.is_empty() {
+        return Ok(crate::skin::default_render(None, Some(model)));
+    }
+    let skin = fetch_base64(&app.skin_url).await?;
+    let cape = if app.cape_url.is_empty() {
+        None
+    } else {
+        Some(fetch_base64(&app.cape_url).await?)
+    };
+    Ok(crate::skin::SkinRender {
+        skin,
+        cape,
+        model,
+        source: crate::skin::SkinSource::Server,
+    })
+}
+
+/// 取当前令牌与服务地址，未登录直接报错。
+fn token_or_err(state: &AppState, action: &str) -> Result<(String, String), AppError> {
+    let stored = read_stored(state).ok_or_else(|| {
+        AppError::new(
+            xcl_core::ErrorCode::Unauthorized,
+            "还没有登录 XCL 账号",
+            format!("登录之后才能{action}"),
+        )
+    })?;
+    Ok((require_server()?, stored.token))
+}
+
+/// 发请求并解析；401 清本地登录态（与 profile / server_stats 同一套语义）。
+async fn authed_json<T: serde::de::DeserializeOwned>(
+    state: &AppState,
+    req: reqwest::RequestBuilder,
+    action: &str,
+) -> Result<T, AppError> {
+    let resp = req
+        .timeout(TIMEOUT)
+        .send()
+        .await
+        .map_err(|err| network_error(action, err))?;
+    if resp.status().as_u16() == 401 {
+        remove_file(state);
+        crate::auth::forget_xcl_account(state);
+        return Err(AppError::new(
+            xcl_core::ErrorCode::Unauthorized,
+            "登录已经失效",
+            format!("重新登录一次就能继续{action}"),
+        ));
+    }
+    parse_json(resp).await
+}
+
+/// 读本地图片。路径由系统文件选择框给出，这里只做大小兜底。
+fn read_local_file(path: &str, what: &str) -> Result<Vec<u8>, AppError> {
+    const LIMIT: u64 = 8 << 20;
+    let meta = std::fs::metadata(path)
+        .map_err(|err| AppError::io(&err, &format!("读取{what}")))?;
+    if meta.len() > LIMIT {
+        return Err(AppError::validation(
+            format!("{what}太大"),
+            "图片不要超过 8 MB",
+        ));
+    }
+    std::fs::read(path).map_err(|err| AppError::io(&err, &format!("读取{what}")))
+}
+
+/// 手工拼 multipart/form-data。只有文件字段与几个短文本字段，足够用。
+fn multipart_body(
+    fields: &[(&str, String)],
+    file: Option<&[u8]>,
+    filename: &str,
+    content_type: &str,
+) -> (String, Vec<u8>) {
+    let boundary = format!("----xclboundary{:x}{:x}", now(), std::process::id());
+    let mut body: Vec<u8> = Vec::with_capacity(4096 + file.map_or(0, |f| f.len()));
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    if let Some(data) = file {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(data);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+/// 下载一张图的原始字节（上传素材 / 转 base64 共用）。
+async fn fetch_bytes(url: &str) -> Result<Vec<u8>, AppError> {
+    let resp = client()
+        .get(url)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|err| network_error("下载外观图片", err))?;
+    if !resp.status().is_success() {
+        return Err(network_error(
+            "下载外观图片",
+            resp.error_for_status().unwrap_err(),
+        ));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|err| network_error("读取外观图片", err))?;
+    Ok(bytes.to_vec())
+}
+
+/// 下载一张图并 base64 编码（给 3D 预览兜底用）。
+async fn fetch_base64(url: &str) -> Result<String, AppError> {
+    use base64::Engine as _;
+    Ok(base64::engine::general_purpose::STANDARD.encode(fetch_bytes(url).await?))
 }
 
 // ---------- 内部 ----------
@@ -329,6 +965,84 @@ fn finish_login(state: &AppState, resp: SessionResponse) -> Result<AccountView, 
 ///
 /// 服务端当然也会检，这里是为了不让一次明显无效的请求出网：注册还要先算
 /// 二十万次 sha256 呢，用户名带空格就别白算了。
+/// 领一道人机验证题并解出来，返回可以直接塞进请求体的 `captcha` 字段。
+///
+/// 注册和发验证码都要过这一关 —— 后者更需要：「发信」是唯一会花钱的操作。
+async fn captcha_proof() -> Result<serde_json::Value, AppError> {
+    let challenge = get_challenge().await?;
+    match challenge.provider.as_str() {
+        "pow" => {
+            let text = challenge
+                .challenge
+                .clone()
+                .ok_or_else(|| AppError::parse("人机验证异常", "服务端没有下发挑战，请稍后重试"))?;
+            let bits = challenge.difficulty.unwrap_or(20);
+            // 算题是纯 CPU 循环，必须挪出 async 线程，否则整个后端在这一秒里没法响应别的命令
+            let nonce = tokio::task::spawn_blocking(move || solve_pow(&text, bits))
+                .await
+                .map_err(|err| AppError::parse("人机验证失败", err.to_string()))??;
+            Ok(serde_json::json!({
+                "provider": "pow",
+                "challenge": challenge.challenge,
+                "nonce": nonce,
+            }))
+        }
+        "turnstile" => Err(AppError::unsupported(
+            "需要完成人机验证",
+            "当前服务器要求 Cloudflare 人机验证，客户端还没接这一步",
+        )
+        .with_hint("请让管理员先关闭 Turnstile，或改用网页完成注册")),
+        other => Err(AppError::parse(
+            "人机验证异常",
+            format!("服务端返回了不认识的验证方式「{other}」"),
+        )),
+    }
+}
+
+/// 只需要「成功 / 失败」的接口：验证码、重置密码都是这种。
+async fn post_ok(path: &str, body: serde_json::Value) -> Result<(), AppError> {
+    let url = format!("{}/v1/{}", require_server()?, path);
+    let resp = client()
+        .post(&url)
+        .timeout(TIMEOUT)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|err| network_error("连接账号服务器", err))?;
+    // 复用 parse_json 的错误映射：成功时返回体是 {"message":...} 或 {"ok":true}
+    let _: serde_json::Value = parse_json(resp).await?;
+    Ok(())
+}
+
+/// 邮箱规范化 + 粗校验。服务端还会再检一遍，这里是为了不出无谓的网络往返。
+fn check_email(raw: &str) -> Result<String, AppError> {
+    let email = raw.trim().to_lowercase();
+    let shaped = email.len() <= 254
+        && !email.contains(char::is_whitespace)
+        && email.split('@').count() == 2
+        && email
+            .split('@')
+            .nth(1)
+            .is_some_and(|domain| domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.'));
+    if !shaped {
+        return Err(
+            AppError::validation("邮箱格式不对", "请输入一个能收到邮件的邮箱地址")
+                .with_hint("邮箱用来接收验证码，也是以后找回密码的唯一凭据"),
+        );
+    }
+    Ok(email)
+}
+
+/// 六位数字验证码的本地校验。
+fn check_code(raw: &str) -> Result<String, AppError> {
+    let code = raw.trim();
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AppError::validation("验证码不对", "验证码是 6 位数字")
+            .with_hint("对照邮件里的验证码，或重新获取一封"));
+    }
+    Ok(code.to_string())
+}
+
 fn check_credentials(
     username: &str,
     password: &str,
@@ -482,7 +1196,10 @@ fn client() -> &'static reqwest::Client {
     })
 }
 
-fn server() -> String {
+/// 构建期注入的账号服务地址（形如 `https://account.example.com`）。
+///
+/// `auth` 模块要拿它拼出自家 Yggdrasil 地址，所以可见性放开到 crate。
+pub(crate) fn server() -> String {
     std::env::var("XCL_ACCOUNT_SERVER")
         .ok()
         .map(|value| value.trim().trim_end_matches('/').to_string())
@@ -500,7 +1217,7 @@ fn require_server() -> Result<String, AppError> {
             "没有配置账号服务",
             "这个构建没有内置账号服务地址",
         )
-        .with_hint("在config.toml的connect.accountServer里填上"));
+        .with_hint("设置环境变量 XCL_ACCOUNT_SERVER，或用带账号服务地址的配置重新构建"));
     }
     Ok(url)
 }

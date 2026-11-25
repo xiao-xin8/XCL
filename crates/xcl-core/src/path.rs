@@ -19,6 +19,7 @@
 //!   http/                            HTTP 缓存
 //!   temp/                            下载临时文件（未完成的 .part）
 //!   skin/                            皮肤（地址索引 + 位图，见 `xcl-service::skin`）
+//!     thumb/                         外观列表的 3D 缩略图（渲染成品）
 //! ```
 //!
 //! 本模块只做纯路径计算，不碰文件系统。目录是否真的存在由上层负责。
@@ -76,6 +77,15 @@ impl PathLayout {
     /// 皮肤位图目录：文件名是 URL 的 sha1（由调用方算）。
     pub fn skin_blob_dir(&self) -> PathBuf {
         self.skin_cache_dir().join("blob")
+    }
+
+    /// 外观缩略图目录：素材列表里那些 3D 小人头，渲染一次就存这里。
+    ///
+    /// 和 `blob` 分开：`blob` 是「下载来的原图」，这里是「我们渲染出来的成品」，
+    /// 混在一起会让「按 URL 找源图」的逻辑扫到一堆不相干的文件。
+    /// 放在 `skin_cache_dir` 下面，才能被设置页的「皮肤」缓存统计与清理带上。
+    pub fn skin_thumb_dir(&self) -> PathBuf {
+        self.skin_cache_dir().join("thumb")
     }
 
     pub fn config_file(&self) -> PathBuf {

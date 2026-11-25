@@ -60,6 +60,10 @@ pub struct AppInfo {
     pub target_os: &'static str,
     pub target_arch: &'static str,
     pub debug: bool,
+    /// 站点根（皮肤/披风商店的清单与图片）；没注入时为空串。
+    pub site_game: &'static str,
+    /// 启动器官网；没注入时为空串。
+    pub site_home: &'static str,
 }
 
 /// 应用基础信息。
@@ -71,6 +75,8 @@ pub fn app_info() -> AppInfo {
         target_os: std::env::consts::OS,
         target_arch: std::env::consts::ARCH,
         debug: cfg!(debug_assertions),
+        site_game: xcl_core::config::SITE_GAME_ENDPOINT,
+        site_home: xcl_core::config::SITE_HOME_ENDPOINT,
     }
 }
 
@@ -1440,10 +1446,27 @@ pub async fn java_suggest(
 
 // ---------- 账号 ----------
 
-/// 所有账号（当前账号排最前）。脱敏视图，不含密码与 token。
+/// 所有账号（按添加顺序）。脱敏视图，不含密码与 token。
+///
+/// 读列表前先把「XCL 账号」对齐一次：登录了就该有、登出了就不该在。
+/// 同步失败不拦着展示 —— 拿到什么给什么，比整个列表报错强。
 #[tauri::command]
-pub fn account_list(state: State<'_, Arc<AppState>>) -> Vec<xcl_service::auth::AccountView> {
-    state.accounts()
+pub async fn account_list(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<xcl_service::auth::AccountView>, AppError> {
+    if let Err(err) = xcl_service::auth::sync_xcl_account(state.inner()).await {
+        tracing::warn!(error = %err, "同步 XCL 账号失败");
+    }
+    Ok(state.accounts())
+}
+
+/// 自家 Yggdrasil 认证地址（`…/mcapi`）。没注入账号服务时返回 `None`。
+///
+/// 前端拿它识别「添加第三方账号时填的是不是我们自己的地址」，
+/// 命中就直接转去登录 XCL 账号，不再问邮箱密码。
+#[tauri::command]
+pub fn xcl_auth_server() -> Option<String> {
+    xcl_service::auth::xcl_ygg_url()
 }
 
 /// 添加离线账号并切为当前。
@@ -1561,12 +1584,18 @@ pub async fn account_remove(state: State<'_, Arc<AppState>>, id: String) -> Resu
 ///
 /// 位图是 base64（PNG），前端直接拼 dataURL。拉取失败会自动回落到内置
 /// 默认皮肤，所以这个命令不会因为网络问题失败。
+///
+/// `force` 为真时绕过两层缓存（地址索引 + 位图），点「刷新登录」后
+/// 前端拿它立刻重拉一次。
 #[tauri::command]
 pub async fn skin_current(
     state: State<'_, Arc<AppState>>,
     account_id: Option<String>,
+    force: Option<bool>,
 ) -> Result<xcl_service::skin::SkinRender, AppError> {
-    Ok(state.skin_render(account_id.as_deref()).await)
+    Ok(state
+        .skin_render(account_id.as_deref(), force.unwrap_or(false))
+        .await)
 }
 
 /// 启动游戏。立刻返回 `running` 快照，之后日志与终态走 `launch://event`。
@@ -1837,15 +1866,33 @@ pub async fn connect_account_login(
     xcl_service::connect_account::login(&state, &username, &password).await
 }
 
-/// 注册。内部会领一道人机验证题、算完再提交，耗时约 0.3~1 秒。
+/// 注册。内部会算一次人机验证（约 0.3~1 秒），邮箱必须已经收过验证码。
 #[tauri::command]
 pub async fn connect_account_register(
     state: State<'_, Arc<AppState>>,
     username: String,
     password: String,
+    email: String,
+    code: String,
 ) -> Result<AccountView, AppError> {
     let state = Arc::clone(state.inner());
-    xcl_service::connect_account::register(&state, &username, &password).await
+    xcl_service::connect_account::register(&state, &username, &password, &email, &code).await
+}
+
+/// 发送邮箱验证码。`purpose` = `register`（注册）或 `reset`（找回密码）。
+#[tauri::command]
+pub async fn connect_account_send_code(email: String, purpose: String) -> Result<(), AppError> {
+    xcl_service::connect_account::send_email_code(&email, &purpose).await
+}
+
+/// 用邮箱验证码重置密码（不需要登录，也不需要旧密码）。
+#[tauri::command]
+pub async fn connect_account_reset_password(
+    email: String,
+    code: String,
+    password: String,
+) -> Result<(), AppError> {
+    xcl_service::connect_account::reset_password(&email, &code, &password).await
 }
 
 /// 登出。本地一定清干净，服务端那一步失败也不影响。
@@ -1874,4 +1921,271 @@ pub async fn connect_account_check(
 ) -> Result<AccountView, AppError> {
     let state = Arc::clone(state.inner());
     xcl_service::connect_account::check(&state).await
+}
+
+/// 账号详情页的完整资料（`/v1/auth/me`），不含令牌。
+#[tauri::command]
+pub async fn connect_account_profile(
+    state: State<'_, Arc<AppState>>,
+) -> Result<xcl_service::connect_account::ProfileView, AppError> {
+    let state = Arc::clone(state.inner());
+    xcl_service::connect_account::profile(&state).await
+}
+
+/// 当前账号的桥接地址（账号页「服务器」那一组展示用）。
+#[tauri::command]
+pub fn connect_account_bridge(state: State<'_, Arc<AppState>>) -> Option<String> {
+    xcl_service::connect_account::bridge_addr(state.inner())
+}
+
+/// 修改密码：旧密码 + 新密码（服务端会作废其它设备的登录态）。
+#[tauri::command]
+pub async fn connect_account_change_password(
+    state: State<'_, Arc<AppState>>,
+    old_password: String,
+    new_password: String,
+) -> Result<(), AppError> {
+    let state = Arc::clone(state.inner());
+    xcl_service::connect_account::change_password(&state, &old_password, &new_password).await
+}
+
+/// 当前账号在各游戏服的统计（在线、位置、时长、背包等）。
+#[tauri::command]
+pub async fn connect_account_server_stats(
+    state: State<'_, Arc<AppState>>,
+) -> Result<serde_json::Value, AppError> {
+    let state = Arc::clone(state.inner());
+    xcl_service::connect_account::server_stats(&state).await
+}
+
+// ---------- 账号外观：皮肤 / 披风 / 头像 / 素材库 ----------
+
+/// 弹一张 PNG 选择框；取消返回 `None`。
+async fn pick_png(app: &AppHandle, label: &str) -> Result<Option<String>, AppError> {
+    use tauri_plugin_dialog::DialogExt;
+    let dialog = app.dialog().file().add_filter(label, &["png"]);
+    let picked = tauri::async_runtime::spawn_blocking(move || dialog.blocking_pick_file())
+        .await
+        .map_err(|e| {
+            AppError::new(
+                xcl_core::ErrorCode::Unknown,
+                "打开图片选择器失败",
+                e.to_string(),
+            )
+        })?;
+    Ok(picked.map(|p| p.to_string()))
+}
+
+/// 当前账号的外观（皮肤 / 披风 / 头像 URL）。
+#[tauri::command]
+pub async fn connect_account_appearance(
+    state: State<'_, Arc<AppState>>,
+) -> Result<xcl_service::connect_account::AppearanceView, AppError> {
+    let state = Arc::clone(state.inner());
+    xcl_service::connect_account::appearance(&state).await
+}
+
+/// 当前外观的 3D 预览数据（base64，直接喂 SkinViewer3D）。
+#[tauri::command]
+pub async fn connect_account_skin_render(
+    state: State<'_, Arc<AppState>>,
+) -> Result<xcl_service::skin::SkinRender, AppError> {
+    let state = Arc::clone(state.inner());
+    xcl_service::connect_account::skin_render(&state).await
+}
+
+/// 上传皮肤 / 披风；`remove=true` 时卸下，不弹选择框。
+#[tauri::command]
+pub async fn connect_account_upload_skin(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    kind: String,
+    model: String,
+    remove: bool,
+) -> Result<serde_json::Value, AppError> {
+    let state = Arc::clone(state.inner());
+    if remove {
+        return xcl_service::connect_account::upload_skin(&state, "", &kind, &model, true).await;
+    }
+    let Some(path) = pick_png(&app, "皮肤图片").await? else {
+        return Ok(serde_json::json!({ "cancelled": true }));
+    };
+    xcl_service::connect_account::upload_skin(&state, &path, &kind, &model, false).await
+}
+
+/// 上传头像；取消返回 `{cancelled:true}`。
+#[tauri::command]
+pub async fn connect_account_upload_avatar(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<serde_json::Value, AppError> {
+    let state = Arc::clone(state.inner());
+    let Some(path) = pick_png(&app, "头像图片").await? else {
+        return Ok(serde_json::json!({ "cancelled": true }));
+    };
+    xcl_service::connect_account::upload_avatar(&state, &path).await
+}
+
+/// 上传头像（字节版）：前端 canvas 压缩后传，不再让 Rust 弹框读原图。
+#[tauri::command]
+pub async fn connect_account_upload_avatar_bytes(
+    state: State<'_, Arc<AppState>>,
+    bytes: Vec<u8>,
+) -> Result<serde_json::Value, AppError> {
+    let state = Arc::clone(state.inner());
+    xcl_service::connect_account::upload_avatar_bytes(&state, &bytes).await
+}
+
+/// 上传素材（字节版）：前端已缩到 64×64 / 64×32 并重编码为 PNG。
+#[tauri::command]
+pub async fn connect_account_upload_texture_bytes(
+    state: State<'_, Arc<AppState>>,
+    kind: String,
+    name: String,
+    public: bool,
+    bytes: Vec<u8>,
+) -> Result<serde_json::Value, AppError> {
+    let state = Arc::clone(state.inner());
+    xcl_service::connect_account::upload_texture_bytes(&state, &bytes, &kind, &name, public).await
+}
+
+/// 素材库：`scope` = mine|public，`kind` = skin|cape。
+#[tauri::command]
+pub async fn connect_account_textures(
+    state: State<'_, Arc<AppState>>,
+    kind: String,
+    scope: String,
+) -> Result<Vec<xcl_service::connect_account::TextureView>, AppError> {
+    let state = Arc::clone(state.inner());
+    xcl_service::connect_account::textures(&state, &kind, &scope).await
+}
+
+/// 上传素材到素材库。
+#[tauri::command]
+pub async fn connect_account_upload_texture(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    kind: String,
+    name: String,
+    public: bool,
+) -> Result<serde_json::Value, AppError> {
+    let state = Arc::clone(state.inner());
+    let Some(path) = pick_png(&app, "素材图片").await? else {
+        return Ok(serde_json::json!({ "cancelled": true }));
+    };
+    xcl_service::connect_account::upload_texture(&state, &path, &kind, &name, public).await
+}
+
+/// 穿上一份素材。
+#[tauri::command]
+pub async fn connect_account_equip_texture(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    model: String,
+) -> Result<(), AppError> {
+    let state = Arc::clone(state.inner());
+    xcl_service::connect_account::equip_texture(&state, &id, &model).await
+}
+
+/// 按 URL 设置皮肤/披风（站点静态素材用）。
+#[tauri::command]
+pub async fn connect_account_apply_texture_url(
+    state: State<'_, Arc<AppState>>,
+    url: String,
+    kind: String,
+    model: String,
+) -> Result<(), AppError> {
+    let state = Arc::clone(state.inner());
+    xcl_service::connect_account::apply_texture_url(&state, &url, &kind, &model).await
+}
+
+/// 复位皮肤/披风成默认（卸下）。
+#[tauri::command]
+pub async fn connect_account_remove_texture(
+    state: State<'_, Arc<AppState>>,
+    kind: String,
+) -> Result<(), AppError> {
+    let state = Arc::clone(state.inner());
+    xcl_service::connect_account::remove_texture(&state, &kind).await
+}
+
+/// 已购的站点素材 id 列表。
+#[tauri::command]
+pub async fn connect_account_owned(
+    state: State<'_, Arc<AppState>>,
+    kind: String,
+) -> Result<Vec<String>, AppError> {
+    let state = Arc::clone(state.inner());
+    xcl_service::connect_account::owned(&state, &kind).await
+}
+
+/// 记录一份已购素材。
+#[tauri::command]
+pub async fn connect_account_own(
+    state: State<'_, Arc<AppState>>,
+    kind: String,
+    id: String,
+) -> Result<Vec<String>, AppError> {
+    let state = Arc::clone(state.inner());
+    xcl_service::connect_account::own(&state, &kind, &id).await
+}
+
+// ---------- 外观贴图的源图 ----------
+//
+// 由后端统一取图并落盘（和账号皮肤共用一个 blob 缓存），前端拿 dataURL 直接渲染。
+// 这样「点一下换皮肤」不用再等 WebView 出网，也绕开了跨域。
+
+/// 批量取源图。返回 `url → dataURL`，取不到的 url 不出现。
+#[tauri::command]
+pub async fn texture_sources_get(
+    state: State<'_, Arc<AppState>>,
+    urls: Vec<String>,
+) -> Result<std::collections::HashMap<String, String>, AppError> {
+    let state = Arc::clone(state.inner());
+    Ok(xcl_service::texture_source::get_many(&state.layout, &urls).await)
+}
+
+// ---------- 外观缩略图磁盘缓存 ----------
+//
+// 渲染在 WebView 里（skinview3d），这里只管存取成品 PNG。读是批量的：
+// 打开外观页时一次问完整屏，命中就直接出图，不再一张一张走 IPC。
+
+/// 一条待写入的缩略图：`data` 是 `data:image/png;base64,...`。
+#[derive(serde::Deserialize)]
+pub struct ThumbEntry {
+    pub url: String,
+    pub data: String,
+}
+
+/// 批量读缩略图缓存。返回 `url → dataURL`，没命中的 url 不出现。
+#[tauri::command]
+pub async fn thumb_cache_get(
+    state: State<'_, Arc<AppState>>,
+    kind: String,
+    size: u32,
+    urls: Vec<String>,
+) -> Result<std::collections::HashMap<String, String>, AppError> {
+    let layout = state.layout.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        xcl_service::thumb_cache::get_many(&layout, &kind, size, &urls)
+    })
+    .await
+    .map_err(|err| AppError::parse("读取缩略图缓存失败", err.to_string()))
+}
+
+/// 批量写缩略图缓存，返回真正写成功的条数（坏的、太大的直接跳过）。
+#[tauri::command]
+pub async fn thumb_cache_put(
+    state: State<'_, Arc<AppState>>,
+    kind: String,
+    size: u32,
+    items: Vec<ThumbEntry>,
+) -> Result<usize, AppError> {
+    let layout = state.layout.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let pairs: Vec<(String, String)> = items.into_iter().map(|it| (it.url, it.data)).collect();
+        xcl_service::thumb_cache::put_many(&layout, &kind, size, &pairs)
+    })
+    .await
+    .map_err(|err| AppError::parse("写入缩略图缓存失败", err.to_string()))?
 }

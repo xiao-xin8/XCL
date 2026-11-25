@@ -846,6 +846,85 @@ export type AccountView = {
   createdAtMs: number;
   /** 离线账号手动选的皮肤模型；null / 缺省 = 按 UUID 自动 */
   skinModel?: SkinModel | null;
+  /**
+   * 跟着联机登录态自动出现的 XCL 账号。
+   *
+   * 这类账号不能删、没有邮箱密码，刷新走「用会话重新签一张令牌」，
+   * 登出之后自己就消失了。
+   */
+  managed: boolean;
+};
+
+/** `connect_account_profile` 的返回：账号页「账号信息」用，和游戏账号无关。 */
+export type AccountProfile = {
+  id: number;
+  uuid: string;
+  username: string;
+  email: string;
+  /** Unix 秒 */
+  createdAt: number;
+  /** Unix 秒 */
+  lastLoginAt: number;
+};
+
+/** 当前账号的外观（xcld `/v1/account/appearance`）。 */
+export type AccountAppearance = {
+  id: string;
+  name: string;
+  /** `default`（经典 Steve）| `slim`（纤细 Alex） */
+  model: string;
+  skinUrl: string;
+  capeUrl: string;
+  avatarUrl: string;
+  avatarHash?: string;
+};
+
+/** 素材库条目（xcld `/v1/account/textures`）。 */
+export type AccountTexture = {
+  id: string;
+  type: string;
+  name: string;
+  public: number;
+  created_at: number;
+  url: string;
+};
+
+/** 单个游戏服的统计（xcld /v1/account/server-stats，字段与官网一致） */
+export type ServerStat = {
+  server_id: string;
+  name?: string;
+  firstSeen?: number | null;
+  lastSeen?: number | null;
+  firstPlayed?: number | null;
+  lastPlayed?: number | null;
+  world?: string;
+  x?: number;
+  y?: number;
+  z?: number;
+  health?: number;
+  maxHealth?: number;
+  hunger?: number;
+  saturation?: number;
+  level?: number;
+  gamemode?: string;
+  playtimeSeconds?: number;
+  deaths?: number;
+  playerKills?: number;
+  mobKills?: number;
+  jumps?: number;
+  walkCm?: number;
+  sprintCm?: number;
+  flyCm?: number;
+  swimCm?: number;
+  inventory?: { slot: number; type: string; amount: number; name?: string }[];
+  enderChest?: { slot: number; type: string; amount: number; name?: string }[];
+};
+
+/** 账号维度的服务器统计汇总。`stats.total` 是多服合并。 */
+export type ServerStatsData = {
+  name: string;
+  servers: { id: string; name: string }[];
+  stats: Record<string, ServerStat>;
 };
 
 /** 第三方服务器上的一个角色 */
@@ -960,6 +1039,8 @@ export type MemoryMode = "auto" | "custom";
 
 export type AppConfig = {
   schemaVersion: number;
+  /** 微软登录用的 Azure 应用 id；空 = 用构建期烘焙的那份 */
+  msaClientId: string;
   mirror: {
     provider: MirrorProvider;
     downloadStrategy: SourceStrategy;
@@ -973,6 +1054,8 @@ export type AppConfig = {
     splitTotalConnections: number;
     /** 单个地址失败后重试几次（不含第一次尝试） */
     retries: number;
+    /** 整轮结束后失败文件自动补跑几轮；0 = 关闭 */
+    autoRetryRounds: number;
   };
   java: {
     /** 空 = 自动探测 */
@@ -1027,6 +1110,8 @@ export type AppConfig = {
     windowWidth: number;
     windowHeight: number;
     showConnectTab: boolean;
+    /** 是否在顶部显示「账号」页签（只影响入口，XCL 登录态不动） */
+    showAccountTab: boolean;
     /** 首页最后选中的版本 id；空串 = 还没选过，回退到列表第一个 */
     selectedVersion: string;
   };

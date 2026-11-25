@@ -123,6 +123,12 @@ func runServe(log *slog.Logger, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	dir := fs.String("dir", "./data", "数据目录")
 	addr := fs.String("addr", "127.0.0.1:8080", "HTTP 监听地址")
+	// MC 外置登录走单独的对外地址（隧道指向它），但同一套路由、同一个进程。
+	// 不新开服务：账号、密码校验、限流、封禁状态都只有一份。
+	publicAddr := fs.String("public-addr", strings.TrimSpace(os.Getenv("XCL_PUBLIC_ADDR")),
+		"对外 HTTP 监听地址（MC 外置登录 / mcauth），空表示不启")
+	yggBase := fs.String("ygg-base-url", strings.TrimSpace(os.Getenv("XCL_YGG_BASE_URL")),
+		"外置登录的对外根地址，如 https://mcauth.example.com")
 	bridgeAddr := fs.String("bridge", "0.0.0.0:11010", "TCP 桥接监听地址，空字符串表示不启")
 	upstream := fs.String("upstream", "127.0.0.1:11011", "easytier core 地址")
 	ttl := fs.Duration("ttl", 30*24*time.Hour, "登录态有效期")
@@ -183,12 +189,21 @@ func runServe(log *slog.Logger, args []string) error {
 	accountSrv := api.New(api.Config{
 		SignKey:        signKey,
 		TokenTTL:       *ttl,
+		YggBaseURL:     *yggBase,
+		StateDir:       *dir,
+		InternalSecret: strings.TrimSpace(os.Getenv("XCL_INTERNAL_SECRET")),
+		CORSOrigins:    splitList(os.Getenv("XCL_CORS_ORIGINS")),
 		TrustForwarded: *trustForwarded,
 		// 账号接口走 Cloudflare，桥接走裸 TCP，地址必须分开下发
 		BridgeAdvertise:  strings.TrimSpace(os.Getenv("XCL_BRIDGE_ADVERTISE")),
 		PowSeed:          powSeed,
 		TurnstileSecret:  strings.TrimSpace(os.Getenv("XCL_TURNSTILE_SECRET")),
 		TurnstileSiteKey: strings.TrimSpace(os.Getenv("XCL_TURNSTILE_SITEKEY")),
+		// 注册与找回密码的验证码邮件（Resend）
+		BridgeSecret: strings.TrimSpace(os.Getenv("XCL_BRIDGE_SECRET")),
+		ResendKey:    strings.TrimSpace(os.Getenv("XCL_RESEND_KEY")),
+		ResendFrom:   strings.TrimSpace(os.Getenv("XCL_RESEND_FROM")),
+		SiteName:     strings.TrimSpace(os.Getenv("XCL_SITE_NAME")),
 		// 默认允许降级：Cloudflare 一挂，注册就全停的代价太大
 		AllowPowFallback:   true,
 		RegisterPerDay:     *registerPerDay,
@@ -257,6 +272,28 @@ func runServe(log *slog.Logger, args []string) error {
 		}
 	}()
 
+	// 第二个监听：同一份 handler，供 MC 外置登录使用。
+	// 分开两个地址不是为了隔离，而是因为隧道（mcauth）指向 8082、
+	// 启动器（xclapi）指向 8081，两边都不能改，只能一个进程听两个口。
+	var pubSrv *http.Server
+	if *publicAddr != "" {
+		pubSrv = &http.Server{
+			Addr:              *publicAddr,
+			Handler:           handler,
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			WriteTimeout:      15 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+		go func() {
+			log.Info("外置登录 HTTP 已监听", "addr", *publicAddr, "base", *yggBase)
+			if err := pubSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Error("外置登录 HTTP 退出", "err", err)
+				stop()
+			}
+		}()
+	}
+
 	// 熔断看门狗：每秒看一眼，命中就动手。
 	//
 	// 分两档是因为「被刷」和「要崩了」是两件不同的事：
@@ -290,6 +327,11 @@ func runServe(log *slog.Logger, args []string) error {
 				} else if n > 0 {
 					log.Info("清理过期会话", "count", n)
 				}
+				if n, err := db.PurgeExpiredYggTokens(now); err != nil {
+					log.Warn("清理过期 Yggdrasil 令牌失败", "err", err)
+				} else if n > 0 {
+					log.Info("清理过期 Yggdrasil 令牌", "count", n)
+				}
 			}
 		}
 	}()
@@ -300,6 +342,11 @@ func runServe(log *slog.Logger, args []string) error {
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Warn("HTTP 关闭超时", "err", err)
+	}
+	if pubSrv != nil {
+		if err := pubSrv.Shutdown(shutdownCtx); err != nil {
+			log.Warn("外置登录 HTTP 关闭超时", "err", err)
+		}
 	}
 	return nil
 }
@@ -623,4 +670,16 @@ func envBool(name string, def bool) bool {
 		return false
 	}
 	return def
+}
+
+// splitList 把逗号分隔的环境变量拆成切片，顺手去掉空白与空项。
+// 例：XCL_CORS_ORIGINS="https://site.example.com, https://www.example.com"
+func splitList(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }

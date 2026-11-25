@@ -23,12 +23,14 @@ import type {
   MsaPollView,
 } from "../lib/types";
 import { toAppError } from "../lib/types";
+import { matchesXclServer } from "../lib/xclServer";
+import { useConfig } from "../lib/config";
 import { BUTTON_SX } from "../lib/buttons";
 import PillTabs from "./PillTabs";
 import Reveal from "./settings/Reveal";
 import ErrorState from "./ErrorState";
 
-/** 顶部三个档位。微软没配 client id 时排在最后，配好后再提前。 */
+/** 顶部三个档位。 */
 type AddTab = "msa" | "offline" | "authlib";
 
 const TABS = [
@@ -36,12 +38,6 @@ const TABS = [
   { value: "authlib", label: "第三方账号" },
   { value: "msa", label: "微软账号" },
 ] as const;
-
-/**
- * 微软登录的真 UI 开关：client id 还没注册到手，先整档只显示一句提示。
- * 代码全部留着，拿到 client id 把这里改回 `true` 就恢复。
- */
-const MSA_UI_READY: boolean = false;
 
 /** 弹窗比 XCL 账号弹窗（xs）大一号，三列字段摆得开。 */
 const DIALOG_MAX = "sm";
@@ -65,8 +61,12 @@ export default function AccountAddDialog(props: {
   onClose: () => void;
   /** 任一方式添加成功后：外面刷新列表，这里关弹窗。 */
   onDone: () => void | Promise<void>;
+  /** 自家认证服务器地址，用来识别「填的是我们自己的地址」。 */
+  ownServer: string | null;
+  /** 地址命中自家服务器：关掉这个弹窗，转去登录 XCL 账号。 */
+  onXclDetected: () => void;
 }) {
-  const { open, onClose, onDone } = props;
+  const { open, onClose, onDone, ownServer, onXclDetected } = props;
   const [tab, setTab] = useState<AddTab>("offline");
 
   return (
@@ -85,7 +85,12 @@ export default function AccountAddDialog(props: {
             <OfflineTab active={tab === "offline"} onDone={onDone} />
           </Reveal>
           <Reveal open={tab === "authlib"}>
-            <AuthlibTab active={tab === "authlib"} onDone={onDone} />
+            <AuthlibTab
+              active={tab === "authlib"}
+              onDone={onDone}
+              ownServer={ownServer}
+              onXclDetected={onXclDetected}
+            />
           </Reveal>
         </Box>
       </DialogContent>
@@ -103,6 +108,10 @@ type MsaPhase = "idle" | "waiting";
 
 function MsaTab(props: { active: boolean; onDone: () => void | Promise<void> }) {
   const { active, onDone } = props;
+  const { config, patch } = useConfig();
+  /** 界面上自己填的 Azure 应用 id（存 config.toml，只在失焦时写盘） */
+  const [clientId, setClientId] = useState("");
+  const seeded = useRef(false);
   const [phase, setPhase] = useState<MsaPhase>("idle");
   const [code, setCode] = useState<MsaLoginStart | null>(null);
   const [busy, setBusy] = useState(false);
@@ -120,6 +129,23 @@ function MsaTab(props: { active: boolean; onDone: () => void | Promise<void> }) 
     setPhase("idle");
     setCopied(false);
   }, []);
+
+  // 配置读回来只填一次：之后以本地输入为准，否则每次 patch 回来都会把
+  // 正在逐字输入的内容盖掉。
+  useEffect(() => {
+    if (seeded.current || !config) return;
+    seeded.current = true;
+    setClientId(config.msaClientId ?? "");
+  }, [config]);
+
+  /** 落盘。逐字写会每敲一下就过一次 IPC + 写盘，所以只在失焦 / 点开始时写。
+   *  返回 Promise：点「开始登录」时要等它落地，否则后端读到的还是旧值。 */
+  const commitClientId = async () => {
+    const next = clientId.trim();
+    setClientId(next);
+    if (next === (config?.msaClientId ?? "")) return;
+    await patch({ msaClientId: next });
+  };
 
   // 切走档位（内容靠 Reveal 收起、不卸载）就把登录取消掉，别在后台空转轮询
   useEffect(() => {
@@ -187,15 +213,6 @@ function MsaTab(props: { active: boolean; onDone: () => void | Promise<void> }) 
       .catch(() => undefined);
   };
 
-  // 真 UI 先不露脸（代码留在下面，一行没删）：client id 还没弄到手
-  if (!MSA_UI_READY) {
-    return (
-      <Typography sx={{ fontSize: 12, color: "text.secondary", lineHeight: 1.7 }}>
-        哈哈哈，作者还没有弄到那个 client id，这功能还用不了。
-      </Typography>
-    );
-  }
-
   return (
     <Stack spacing={1.25}>
       {phase === "idle" && (
@@ -204,12 +221,28 @@ function MsaTab(props: { active: boolean; onDone: () => void | Promise<void> }) 
             用微软账号登录正版 Minecraft。点开始后会打开微软的登录页，
             在网页里输入启动器给出的验证码就完成登录，不用把密码交给启动器。
           </Typography>
+          <TextField
+            size="small"
+            label="应用 ID"
+            fullWidth
+            value={clientId}
+            disabled={busy || !active}
+            onChange={(e) => setClientId(e.target.value)}
+            onBlur={() => void commitClientId()}
+            helperText="在 Azure 门户注册一个应用后拿到的客户端 ID，只保存在本机配置里"
+          />
           <Box>
             <Button
               variant="contained"
               sx={BUTTON_SX}
-              disabled={busy || !active}
-              onClick={() => void begin()}
+              disabled={busy || !active || !clientId.trim()}
+              onClick={() => {
+                // 先把 id 写进配置，再开始登录 —— 后端读的是配置文件里的值
+                void (async () => {
+                  await commitClientId();
+                  await begin();
+                })();
+              }}
             >
               {busy ? "正在获取验证码…" : "开始登录"}
             </Button>
@@ -364,8 +397,13 @@ function OfflineTab(props: { active: boolean; onDone: () => void | Promise<void>
 
 // ---------- 第三方账号（Yggdrasil） ----------
 
-function AuthlibTab(props: { active: boolean; onDone: () => void | Promise<void> }) {
-  const { active } = props;
+function AuthlibTab(props: {
+  active: boolean;
+  onDone: () => void | Promise<void>;
+  ownServer: string | null;
+  onXclDetected: () => void;
+}) {
+  const { active, ownServer, onXclDetected } = props;
   const [server, setServer] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -378,7 +416,22 @@ function AuthlibTab(props: { active: boolean; onDone: () => void | Promise<void>
     serverUrl: string;
   } | null>(null);
 
+  /**
+   * 地址一填完就判断是不是自家服务器。
+   *
+   * 命中率只跟完整地址有关（半截输入不匹配），所以这里可以逐字判断：
+   * 玩家粘贴完的那一刻就切走，不用再点「登录」试一次。
+   */
+  const changeServer = (value: string) => {
+    setServer(value);
+    if (matchesXclServer(value, ownServer)) onXclDetected();
+  };
+
   const submit = async (profileId?: string) => {
+    if (matchesXclServer(server, ownServer)) {
+      onXclDetected();
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -451,7 +504,7 @@ function AuthlibTab(props: { active: boolean; onDone: () => void | Promise<void>
         fullWidth
         value={server}
         disabled={busy || !active}
-        onChange={(e) => setServer(e.target.value)}
+        onChange={(e) => changeServer(e.target.value)}
         error={!!error}
       />
       <Box>
