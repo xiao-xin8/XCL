@@ -1117,10 +1117,8 @@ export type AppConfig = {
   };
   /** 自更新 */
   update: UpdateConfig;
-  /** 联机：房间身份（房间名 + 密码），与游戏端口无关 */
+  /** 联机：房间在云端，本地只留界面侧的引导状态 */
   connect: {
-    room: string;
-    secret: string;
     /** 是否已经看过「离线账号进不去」的首次提示（只看一次） */
     hintSeen: boolean;
   };

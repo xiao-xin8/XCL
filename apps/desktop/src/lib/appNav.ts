@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from "react";
 import type { NavKey } from "../components/TitleBar";
 
 /**
@@ -24,4 +25,39 @@ export function bindNavigate(fn: Listener): () => void {
   return () => {
     if (listener === fn) listener = null;
   };
+}
+
+// ---------- 当前页签（只读） ----------
+
+/**
+ * 有些常驻在页面外面的东西（右下角悬浮球）要判断「现在是不是正停在某一页」：
+ * 联机房间里离开页面之后才留球，停在联机页时不摆一个盖住按钮的球。
+ *
+ * 这里存一份 `nav` 的镜像，由 `App` 每次换页签时推上来，组件用
+ * `useSyncExternalStore` 订阅 —— 不再走 context，也不额外渲染。
+ */
+let currentNav: NavKey | null = null;
+const navSubscribers = new Set<() => void>();
+
+/** `App` 每次换页签调用一次。 */
+export function publishNav(nav: NavKey): void {
+  if (currentNav === nav) return;
+  currentNav = nav;
+  for (const fn of navSubscribers) fn();
+}
+
+export function subscribeNav(fn: () => void): () => void {
+  navSubscribers.add(fn);
+  return () => {
+    navSubscribers.delete(fn);
+  };
+}
+
+function readNav(): NavKey | null {
+  return currentNav;
+}
+
+/** 当前页签。`App` 第一次推上来之前是 `null`。 */
+export function useCurrentNav(): NavKey | null {
+  return useSyncExternalStore(subscribeNav, readNav, readNav);
 }

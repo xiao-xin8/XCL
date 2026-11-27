@@ -13,7 +13,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use xcl_connect::{GuestPlan, HostPlan, Invite, LinkSummary, PeerEnd, Phase, advance, devices, guest_args, host_args, parse_peers, summarize};
+use xcl_connect::{GuestPlan, HostPlan, LinkSummary, PeerEnd, Phase, advance, devices, guest_args, host_args, parse_peers, summarize};
 use xcl_core::AppError;
 
 use crate::AppState;
@@ -52,7 +52,7 @@ pub struct ConnectStateView {
     pub role: Option<String>,
     /// 房间名。给界面显示「你在哪个房间」，房主改过名字也认得出。
     pub room: Option<String>,
-    /// 房主的游戏端口（已写进邀请码）。加入方是 `None`。
+    /// 房主的游戏端口。加入方是 `None`。
     pub mc_port: Option<u16>,
     /// 房间里的真人数量（不含自己、不含中继服务器）。
     pub players: usize,
@@ -67,8 +67,8 @@ pub struct ConnectStateView {
     /// 写死 IPv4 字面量，不用 `localhost`：Java 解析 `localhost` 时可能先拿到 `::1`，
     /// 而端口转发只监听 IPv4 回环，撞上就是一个毫无线索的「连接被拒绝」。
     pub local_address: Option<String>,
-    /// 邀请码。房主整局都带着，加入方为 `None`。
-    pub invite: Option<String>,
+    /// 云端房号。
+    pub room_no: Option<String>,
     /// 房间里的设备列表：本机 / 房主 / 成员 / 服务器。顺序已排好。
     pub devices: Vec<DeviceView>,
     pub error: Option<String>,
@@ -103,7 +103,7 @@ impl ConnectStateView {
             best_name: None,
             best_latency_ms: None,
             local_address: None,
-            invite: None,
+            room_no: None,
             devices: Vec::new(),
             error: None,
         }
@@ -135,26 +135,54 @@ struct Session {
     child: Child,
     cancel: CancellationToken,
     role: &'static str,
-    /// 当前房间名与密码。用来拦住「把自己房间的邀请码填进加入框」这种操作 ——
+    /// 当前房间名与密码。用来拦住「加入自己的房间」这种操作 ——
     /// 那会把房主自己顶掉，然后卡在「连接中」等一个永远不会来的对端。
     room: String,
     secret: String,
-    /// 端口与邀请码都是「随时会变」的，和轮询任务共享同一份，别各存一个副本。
+    /// 端口是「随时会变」的，和轮询任务共享同一份，别各存一个副本。
     port: Arc<std::sync::Mutex<u16>>,
-    invite: Arc<std::sync::Mutex<Option<String>>>,
-    /// 房主的转发目标（映射进隧道后的地址）。端口一变就要重编邀请码，
-    /// 重编时得用同一个目标，不能再现算一遍 —— 网卡换了就会算成别的地址。
+    /// 房主的转发目标（映射进隧道后的地址）。上报云端会话地址时要用。
     forward_ip: std::net::Ipv4Addr,
-    /// 共享节点地址，写进邀请码的那一份。
+    /// 共享节点地址，上报云端会话时要用。
     ///
-    /// 存下来而不是每次现读配置：`set_host_port` 拿不到 `AppState`，而且
-    /// 邀请码里的节点必须和房主进程连的是同一个。
+    /// 存下来而不是每次现读配置：`set_host_port` 拿不到 `AppState`，
+    /// 而且上报的节点必须和房主进程连的是同一个。
     node: String,
     /// 推送状态用。`set_host_port` 需要主动通知前端。
     sink: StateSink,
+    /// 云端房间（房主才有）。`None` = 加入方：不负责上报在线 / 离线。
+    cloud: Option<CloudRoom>,
+    /// 关房时要上报离线，所以会话里留一份状态句柄。
+    state: Arc<AppState>,
     /// 本地中继代理。靠 Drop 关：会话被顶掉 / 退出房间 / 启动器退出，
     /// 这里一放手代理就停，不用每个出口都记得手动收。
     _relay: crate::connect_relay::Relay,
+}
+
+/// 一场云端会话的身份。`started_at` 是开机时间（毫秒），
+/// 云端靠它挡住旧进程迟到的上报。
+#[derive(Debug, Clone)]
+struct CloudRoom {
+    no: String,
+    session_id: String,
+    started_at: i64,
+}
+
+impl CloudRoom {
+    fn new(no: &str) -> Self {
+        Self {
+            no: no.to_string(),
+            session_id: format!("{:x}-{:x}", now_ms(), std::process::id()),
+            started_at: now_ms(),
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 static SESSION: OnceLock<Mutex<Option<Session>>> = OnceLock::new();
@@ -236,19 +264,42 @@ async fn publish(sink: &StateSink, next: ConnectStateView) {
 
 /// 起房主。
 ///
-/// `mc_port` 是房主那边游戏的端口，会编进邀请码 —— 好友粘一条就能进，
-/// 不用再问「端口多少」。0 表示还没扫到游戏：码照样能出，加入方那边会说明原因。
-pub async fn start_host(
+/// 用云端房间开房。
+///
+/// 组网身份（net_name / net_secret）来自服务端，房主看不到也不需要知道。
+/// 进程起来之后会自动上报会话地址，加入方从云端查。
+pub async fn start_host_ticket(
     state: &Arc<AppState>,
-    room: String,
-    secret: String,
+    ticket: crate::rooms::HostTicket,
     mc_port: u16,
     sink: StateSink,
 ) -> Result<ConnectStateView, AppError> {
+    let cloud = CloudRoom::new(&ticket.no);
+    start_host_identity(
+        state,
+        ticket.net_name,
+        ticket.net_secret,
+        ticket.name,
+        mc_port,
+        sink,
+        cloud,
+    )
+    .await
+}
+
+async fn start_host_identity(
+    state: &Arc<AppState>,
+    room: String,
+    secret: String,
+    label: String,
+    mc_port: u16,
+    sink: StateSink,
+    cloud: CloudRoom,
+) -> Result<ConnectStateView, AppError> {
     ensure_stopped().await;
 
-    // 共享节点是内置的（打包时注入）。空着就不给开房：邀请码里的节点是
-    // 好友要连的地址，编一条连不上的码比直接说「没有」更糟 —— 对方会一直卡住。
+    // 共享节点是内置的（打包时注入）。空着就不给开房：加入方要连的地址，
+    // 编一条连不上的码比直接说「没有」更糟 —— 对方会一直卡住。
     let node = xcl_core::config::RELAY_ENDPOINT.to_string();
     if node.is_empty() {
         return Err(AppError::unsupported(
@@ -256,11 +307,6 @@ pub async fn start_host(
             "共享节点地址没有打进这个构建",
         ));
     }
-
-    // 房间名与密码必填：以前空着就随手生成一个，结果不知道自己的房间叫什么，
-    // 下次开房也对不上号。房间是自己起的，名字也该自己定。
-    let (room, secret) = validate_identity(&room, &secret)?;
-    remember_room(state, &room, &secret);
 
     let local = detect_local_ip()?;
     // 把真实局域网映射进隧道。免 TUN 模式下房主没有虚拟网卡，`--ipv4 10.144.144.1`
@@ -281,42 +327,50 @@ pub async fn start_host(
         instance: "xcl-host".into(),
     };
     let args = host_args(&plan)?;
-    // 没有端口就不给邀请码：粘一条没有端口的码进去也连不上游戏，
-    // 与其给一条半成品，不如等到扫到 / 填了端口再生成。
-    let code = if mc_port == 0 {
-        None
-    } else {
-        Some(
-            Invite {
-                room: plan.room.clone(),
-                secret: plan.secret.clone(),
-                host_ip: forward_ip,
-                mc_port,
-                node: node.clone(),
-            }
-            .encode()?,
-        )
-    };
 
-    let view = ConnectStateView {
-        invite: code.clone(),
+    let mut view = ConnectStateView {
         mc_port: (mc_port > 0).then_some(mc_port),
         ..ConnectStateView::from_phase(Phase::Connecting, "host")
     };
-    spawn_node(state, &args, plan.rpc_port, "host", sink, view, relay, RoomIdentity {
+    view.room_no = Some(cloud.no.clone());
+
+    let identity = RoomIdentity {
         room: plan.room.clone(),
         secret: plan.secret.clone(),
+        label: label.clone(),
         mc_port,
         forward_ip,
-        invite: code,
-        node,
-    })
-    .await
+        node: node.clone(),
+        cloud: Some(cloud.clone()),
+        room_no: Some(cloud.no.clone()),
+    };
+    let view = spawn_node(state, &args, plan.rpc_port, "host", sink, view, relay, identity).await?;
+
+    // 会话已经起来了，再上报给云端。失败不影响开房本身：房间在本地是通的，
+    // 只是大厅里暂时看不到 —— 这种情况要在日志里留痕，界面不必打断。
+    {
+        let holder = Arc::clone(state);
+        let report = crate::rooms::SessionReport {
+            session_id: cloud.session_id,
+            started_at: cloud.started_at,
+            host_ip: forward_ip.to_string(),
+            mc_port,
+            node,
+            players: 0,
+        };
+        let no = cloud.no;
+        tokio::spawn(async move {
+            if let Err(err) = crate::rooms::report_session(&holder, &no, &report).await {
+                tracing::warn!(%err, no, "上报房间会话失败");
+            }
+        });
+    }
+    Ok(view)
 }
 
 /// 由本机局域网地址推出「导出的网段」与「对端要用的转发目标」。
 ///
-/// 两件事必须一起算：网段是房主进程的参数，转发目标是写进邀请码的地址，
+/// 两件事必须一起算：网段是房主进程的参数，转发目标是对端要用的地址，
 /// 一旦两者对不上，对端会拿到一个隧道里根本不存在的目标，表现为「连上了但进不去服」。
 fn forward_target(local: std::net::Ipv4Addr) -> Result<(String, std::net::Ipv4Addr), AppError> {
     match (mapped_cidr(local), mapped_ip(local)) {
@@ -329,68 +383,71 @@ fn forward_target(local: std::net::Ipv4Addr) -> Result<(String, std::net::Ipv4Ad
     }
 }
 
-/// 一个会话的房间身份。房主的端口会随游戏变化，扫到后要重编邀请码，
+/// 一个会话的房间身份。房主的端口会随游戏变化，扫到后要重新上报云端，
 /// 所以这几个字段都得留着，不能算完就扔。
 struct RoomIdentity {
     room: String,
     secret: String,
+    /// 展示名（房名）。界面显示的是它，`room` 是组网名（`xcl-...`）。
+    label: String,
     mc_port: u16,
     /// 转发目标。加入方没有，用不着，但字段留着省得分两种结构。
     forward_ip: std::net::Ipv4Addr,
-    /// 房主有邀请码，加入方没有。
-    invite: Option<String>,
-    /// 邀请码里要写的共享节点。加入方用不到（节点在别人的码里）。
+    /// 上报云端会话时要写的共享节点。加入方用不到（节点在云端票据里）。
     node: String,
-}
-
-/// 房间名与密码的必填校验（顺便去掉首尾空白）。
-fn validate_identity(room: &str, secret: &str) -> Result<(String, String), AppError> {
-    let room = room.trim();
-    let secret = secret.trim();
-    if room.is_empty() {
-        return Err(AppError::validation("房间名不能为空", "房间名是给好友认的标识")
-            .with_hint("随便起一个，比如「小鑫的房间」"));
-    }
-    if secret.is_empty() {
-        return Err(AppError::validation("房间密码不能为空", "没有密码，任何人都能进")
-            .with_hint("随手打几个字就行，好友靠它进同一个房间"));
-    }
-    Ok((room.to_string(), secret.to_string()))
-}
-
-/// 把这次用的房间名与密码记进配置，下次开房默认就用它。
-///
-/// 落盘失败不当成开房失败 —— 房间已经在组了，记不住只是下次得重新填。
-fn remember_room(state: &Arc<AppState>, room: &str, secret: &str) {
-    let current = state.config();
-    if current.connect.room == room && current.connect.secret == secret {
-        return;
-    }
-    let mut next = current;
-    next.connect.room = room.to_string();
-    next.connect.secret = secret.to_string();
-    if let Err(err) = state.update_config(next) {
-        tracing::warn!(%err, "记住联机房间失败");
-    }
+    /// 云端会话（房主才有）。用来上报人数变化。
+    cloud: Option<CloudRoom>,
+    /// 云端房号。房主和加入方都有（加入方也想知道自己在几号房）。
+    room_no: Option<String>,
 }
 
 /// 起加入方。
 ///
-/// 端口从邀请码里读 —— 房主把码发过来就够了，加入方不需要再填任何东西。
-pub async fn start_guest(
+/// 地址是「当下这一刻」的：房主换端口、换网卡，云端都会跟着更新，
+/// 加入方每次加入拿到的都是最新值，不存在「码过期」这回事。
+pub async fn start_guest_ticket(
     state: &Arc<AppState>,
-    code: &str,
+    ticket: crate::rooms::JoinTicket,
     sink: StateSink,
 ) -> Result<ConnectStateView, AppError> {
-    let invite = Invite::decode(code)?;
-    if invite.mc_port == 0 {
+    if ticket.mc_port == 0 {
         return Err(AppError::validation(
             "房主还没开游戏",
-            "这条邀请码里没有游戏端口，房主那边还没扫到游戏",
+            "房主那边还没扫到游戏端口",
         )
-        .with_hint("让房主先点「对局域网开放」，再重新复制一条邀请码给你"));
+        .with_hint("等房主进游戏点「对局域网开放」之后再进"));
     }
-    ensure_not_own_room(&invite).await?;
+    let host_ip: std::net::Ipv4Addr = ticket.host_ip.trim().parse().map_err(|_| {
+        AppError::parse("房主地址不合法", format!("云端给的地址是 {}", ticket.host_ip))
+    })?;
+    let label = ticket.name.clone();
+    start_guest_identity(
+        state,
+        ticket.net_name,
+        ticket.net_secret,
+        label,
+        host_ip,
+        ticket.mc_port,
+        ticket.node,
+        Some(ticket.no),
+        sink,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_guest_identity(
+    state: &Arc<AppState>,
+    room: String,
+    secret: String,
+    label: String,
+    host_ip: std::net::Ipv4Addr,
+    mc_port: u16,
+    node: String,
+    room_no: Option<String>,
+    sink: StateSink,
+) -> Result<ConnectStateView, AppError> {
+    ensure_not_own_room(&room, &secret).await?;
     ensure_stopped().await;
 
     // 本机映射端口单独取：用 MC 端口的话，本机 25565 被占就绑不上。
@@ -398,12 +455,12 @@ pub async fn start_guest(
     // 出口同样是本地代理：加入方也要出示令牌才能连上节点
     let relay = start_relay(state, detect_local_ip()?).await?;
     let plan = GuestPlan {
-        room: invite.room.clone(),
-        secret: invite.secret.clone(),
+        room: room.clone(),
+        secret: secret.clone(),
         // 加入方的虚拟 IP 先按端口派生一个，避免多人撞同一个地址
         virtual_ip: guest_ip(local_port),
-        host_ip: invite.host_ip,
-        mc_port: invite.mc_port,
+        host_ip,
+        mc_port,
         local_port,
         forward_bind: xcl_connect::args::DEFAULT_FORWARD_BIND,
         listen_port: pick_free_port()?,
@@ -413,38 +470,41 @@ pub async fn start_guest(
     };
     let args = guest_args(&plan)?;
 
-    let view = ConnectStateView {
+    let mut view = ConnectStateView {
         local_address: Some(format!("127.0.0.1:{local_port}")),
         ..ConnectStateView::from_phase(Phase::Connecting, "guest")
     };
+    view.room_no = room_no.clone();
     spawn_node(state, &args, plan.rpc_port, "guest", sink, view, relay, RoomIdentity {
         room: plan.room.clone(),
         secret: plan.secret.clone(),
+        label,
         mc_port: plan.mc_port,
         forward_ip: plan.host_ip,
-        invite: None,
-        // 加入方不需要：节点地址来自邀请码，不是本地配置
-        node: String::new(),
+        // 加入方不需要：节点地址来自云端票据
+        node,
+        cloud: None,
+        room_no,
     })
     .await
 }
 
-/// 拦住「把自己房间的邀请码填进加入框」。
+/// 拦住「加入自己的房间」。
 ///
-/// 这个操作一定会失败：`start_guest` 会先 `ensure_stopped()` 把房主进程杀掉，
-/// 然后用同一套房间名/密码去连一个已经不存在的房主，界面就永远卡在「连接中」。
+/// 这个操作一定会失败：`start_guest_ticket` 会先 `ensure_stopped()` 把房主进程杀掉，
+/// 然后用同一套组网身份去连一个已经不存在的房主，界面就永远卡在「连接中」。
 /// 与其让它卡住，不如直接说清楚。
-async fn ensure_not_own_room(invite: &Invite) -> Result<(), AppError> {
+async fn ensure_not_own_room(room: &str, secret: &str) -> Result<(), AppError> {
     let slot = session().lock().await;
     let Some(running) = slot.as_ref() else {
         return Ok(());
     };
-    if running.role == "host" && running.room == invite.room && running.secret == invite.secret {
+    if running.role == "host" && running.room == room && running.secret == secret {
         return Err(AppError::validation(
             "这是你自己创建的房间",
             "本机已经在以房主身份待在这个房间里了",
         )
-        .with_hint("把邀请码发给朋友让他加入，本机不用再填一次"));
+        .with_hint("把房间号发给朋友让他加入，本机不用再填一次"));
     }
     Ok(())
 }
@@ -453,6 +513,19 @@ async fn ensure_not_own_room(invite: &Invite) -> Result<(), AppError> {
 pub async fn stop() -> ConnectStateView {
     let mut slot = session().lock().await;
     if let Some(mut running) = slot.take() {
+        // 先告诉云端「房主下线了」。放在杀进程之前：万一杀进程那一步把运行时的
+        // 出口堵住，这条上报也已经发出去了。失败只记日志 —— 本地房间确实停了，
+        // 云端最多短暂显示「房主还在」，下次开房会覆盖。
+        if let Some(cloud) = running.cloud.clone() {
+            let holder = Arc::clone(&running.state);
+            tokio::spawn(async move {
+                if let Err(err) =
+                    crate::rooms::report_offline(&holder, &cloud.no, &cloud.session_id).await
+                {
+                    tracing::warn!(%err, no = %cloud.no, "关闭房间失败，云端可能仍显示在线");
+                }
+            });
+        }
         running.cancel.cancel();
         let _ = running.child.kill().await;
         // 子进程可能还有孙子（easytier 会自己起线程，不一定有子进程），Windows 上补一刀
@@ -479,10 +552,10 @@ pub async fn stop() -> ConnectStateView {
     idle
 }
 
-/// 房主扫到游戏端口（或游戏换了端口）：重编邀请码，立刻推给界面。
+/// 房主扫到游戏端口（或游戏换了端口）：更新端口并重新上报云端。
 ///
-/// 端口在邀请码里，所以它一变码就得跟着变 —— 界面只管重新复制，
-/// 不用解释「为什么刚才那条码不能用了」。
+/// 加入方每次都查云端的会话地址，所以端口一变就必须立刻报一次 ——
+/// 漏报一次，之后所有加入的人都会打到一个已经关掉的端口上。
 pub async fn set_host_port(port: u16) -> Result<ConnectStateView, AppError> {
     let mut slot = session().lock().await;
     let Some(running) = slot.as_mut() else {
@@ -491,7 +564,7 @@ pub async fn set_host_port(port: u16) -> Result<ConnectStateView, AppError> {
     if running.role != "host" {
         return Err(AppError::unsupported(
             "加入方不需要设端口",
-            "端口已经写在邀请码里了",
+            "端口由房主那边决定",
         ));
     }
     if port == 0 {
@@ -501,24 +574,36 @@ pub async fn set_host_port(port: u16) -> Result<ConnectStateView, AppError> {
         return Ok(last().lock().await.clone());
     }
 
-    let code = Invite {
-        room: running.room.clone(),
-        secret: running.secret.clone(),
-        // 必须用会话里存的那一份：现算的话网卡一变（插网线、开热点）就会算成别的地址，
-        // 而房主进程导出的还是启动时那个网段，两条信息就对不上了。
-        host_ip: running.forward_ip,
-        mc_port: port,
-        node: running.node.clone(),
-    }
-    .encode()?;
     *running.port.lock().unwrap_or_else(|e| e.into_inner()) = port;
-    *running.invite.lock().unwrap_or_else(|e| e.into_inner()) = Some(code.clone());
 
     let sink = Arc::clone(&running.sink);
     let mut view = last().lock().await.clone();
-    view.invite = Some(code);
     view.mc_port = Some(port);
+    // 端口变了，云端那条会话地址也必须跟着变 —— 加入方每次都是查云端的，
+    // 这里漏报一次，之后所有加入的人都会打到一个已经关掉的端口上。
+    let report = running.cloud.as_ref().map(|cloud| {
+        (
+            Arc::clone(&running.state),
+            cloud.no.clone(),
+            crate::rooms::SessionReport {
+                session_id: cloud.session_id.clone(),
+                started_at: cloud.started_at,
+                host_ip: running.forward_ip.to_string(),
+                mc_port: port,
+                node: running.node.clone(),
+                players: view.players,
+            },
+        )
+    });
     drop(slot);
+
+    if let Some((holder, no, report)) = report {
+        tokio::spawn(async move {
+            if let Err(err) = crate::rooms::report_session(&holder, &no, &report).await {
+                tracing::warn!(%err, no, "上报端口变更失败");
+            }
+        });
+    }
 
     *last().lock().await = view.clone();
     sink(view.clone());
@@ -656,11 +741,15 @@ async fn spawn_node(
     }
 
     let cancel = CancellationToken::new();
-    // 轮询每一轮都要带上房间名和当前邀请码（扫到端口后会变），
-    // 所以在这里共享一份，而不是让两个地方各存一个副本。
-    let room_label = identity.room.clone();
-    let invite_cell = Arc::new(std::sync::Mutex::new(identity.invite.clone()));
+    // 轮询每轮都重建视图，房间名从这里带进去。
+    let room_label = identity.label.clone();
     let port_cell = Arc::new(std::sync::Mutex::new(identity.mc_port));
+    // 云端会话要在轮询里按「端口 / 人数变化」上报，先把需要的副本取出来
+    let poll_state = Arc::clone(state);
+    let poll_cloud = identity.cloud.clone();
+    let poll_forward = identity.forward_ip.to_string();
+    let poll_node = identity.node.clone();
+    let poll_room_no = identity.room_no.clone();
     *session().lock().await = Some(Session {
         child,
         cancel: cancel.clone(),
@@ -668,10 +757,11 @@ async fn spawn_node(
         room: identity.room,
         secret: identity.secret,
         port: Arc::clone(&port_cell),
-        invite: Arc::clone(&invite_cell),
         forward_ip: identity.forward_ip,
         node: identity.node,
         sink: Arc::clone(&sink),
+        cloud: identity.cloud,
+        state: Arc::clone(state),
         _relay: relay,
     });
 
@@ -688,6 +778,9 @@ async fn spawn_node(
         let mut ever_online = false;
         // 绕中继持续了多久（按轮数算）。一直打不通就直接说别等了。
         let mut relay_ticks = 0u32;
+        // 上一次成功上报的（端口, 人数）。只在变化时上报：这是事件驱动，
+        // 不是心跳 —— 房主下线靠 stop() 那条 DELETE，不靠定时续命。
+        let mut reported: Option<(u16, usize)> = None;
         loop {
             if cancel.is_cancelled() {
                 break;
@@ -706,13 +799,9 @@ async fn spawn_node(
                     if summary.online {
                         ever_online = true;
                     }
-                    let code = invite_cell
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
                     let mut view = ConnectStateView::from_phase(current, role);
                     view.local_address = poll_address.clone();
-                    apply_summary(&mut view, &summary, &peers, role, code.as_deref());
+                    apply_summary(&mut view, &summary, &peers, role);
                     // 连上过、现在列表里没人了 —— 这不是「正在等待」，
                     // 是「对方走了」。分开说，否则两边界面会各说各话。
                     if ever_online && !summary.online {
@@ -736,10 +825,36 @@ async fn spawn_node(
                         relay_ticks = 0;
                     }
                     view.room = Some(room_label.clone());
+                    view.room_no = poll_room_no.clone();
                     if role == "host" {
                         // 端口 0 表示还没扫到游戏，界面上就不显示
                         let port = *poll_ports.lock().unwrap_or_else(|e| e.into_inner());
                         view.mc_port = (port > 0).then_some(port);
+                        // 端口或人数变了才上报：一个房间一场会话只会变几次，
+                        // 没必要每 2 秒戳一次云端。
+                        let pair = (port, summary.players);
+                        if reported != Some(pair) {
+                            reported = Some(pair);
+                            if let Some(cloud) = poll_cloud.as_ref() {
+                                let holder = Arc::clone(&poll_state);
+                                let report = crate::rooms::SessionReport {
+                                    session_id: cloud.session_id.clone(),
+                                    started_at: cloud.started_at,
+                                    host_ip: poll_forward.clone(),
+                                    mc_port: port,
+                                    node: poll_node.clone(),
+                                    players: summary.players,
+                                };
+                                let no = cloud.no.clone();
+                                tokio::spawn(async move {
+                                    if let Err(err) =
+                                        crate::rooms::report_session(&holder, &no, &report).await
+                                    {
+                                        tracing::warn!(%err, no, "上报房间人数失败");
+                                    }
+                                });
+                            }
+                        }
                     }
                     publish(&poll_sink, view).await;
                 }
@@ -814,7 +929,6 @@ fn apply_summary(
     summary: &LinkSummary,
     peers: &[xcl_connect::Peer],
     role: &str,
-    invite: Option<&str>,
 ) {
     view.players = summary.players;
     view.nodes = summary.nodes;
@@ -822,9 +936,6 @@ fn apply_summary(
     view.via_relay = summary.via_relay;
     view.best_name = summary.best.as_ref().map(|peer| peer.display_name().to_string());
     view.best_latency_ms = summary.best_latency_ms;
-    // 邀请码是房主的全部凭据，轮询每一轮都要带着它，
-    // 否则第一秒之后界面上的邀请码就消失了（曾经真的这样）。
-    view.invite = invite.map(|code| code.to_string());
 
     // 设备列表：谁在这个房间里，一眼看全（本机 / 房主 / 成员 / 服务器）。
     view.devices = devices(peers, role == "host")
@@ -853,27 +964,4 @@ fn apply_summary(
     } else {
         "正在连接房主".to_string()
     };
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 房间名与密码是必填项：空着不该偷偷生成一个，否则根本不知道自己的房间叫什么。
-    #[test]
-    fn empty_room_or_secret_is_rejected() {
-        let err = validate_identity("   ", "secret").expect_err("房间名为空应当被拒");
-        assert!(err.title.contains("房间名"), "{}", err.title);
-        assert!(err.hint.is_some(), "要写清楚怎么填");
-
-        let err = validate_identity("room", "").expect_err("密码为空应当被拒");
-        assert!(err.title.contains("密码"), "{}", err.title);
-    }
-
-    #[test]
-    fn identity_is_trimmed() {
-        let (room, secret) = validate_identity("  我的房间  ", " pw ").unwrap();
-        assert_eq!(room, "我的房间");
-        assert_eq!(secret, "pw");
-    }
 }

@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { Box, Paper, Typography, alpha } from "@mui/material";
+import { TYPE } from "../../type";
 
 /**
  * 一组设置 = 一张卡片 = 一个动画块。
@@ -9,6 +10,9 @@ import { Box, Paper, Typography, alpha } from "@mui/material";
  * 标 `data-page-block` 也行，但没必要，这里用默认规则即可。
  *
  * 反过来：不要给外层滚动容器加 `data-page-block`，一标扫描就停，卡全不动。
+ *
+ * 标题条铺 `primary.light`（跟着强调色走，暗色模式下自动变深），卡片因此有了
+ * 「分节」；行与行之间不再画分隔线 —— 行自己有 hover 底色，那条线只是噪音。
  */
 export default function SettingGroup(props: {
   title: string;
@@ -33,30 +37,22 @@ export default function SettingGroup(props: {
           : {}),
       }}
     >
-      <Box sx={{ px: 2, pt: 1.5, pb: 0.75 }}>
-        <Typography sx={{ fontSize: 13.5, fontWeight: 600, lineHeight: 1.6 }}>
-          {title}
-        </Typography>
+      <Box
+        sx={{
+          bgcolor: danger ? (t) => alpha(t.palette.error.main, 0.12) : "primary.light",
+          px: 2,
+          pt: 1.25,
+          pb: 1,
+        }}
+      >
+        <Typography sx={{ ...TYPE.group, color: "text.primary" }}>{title}</Typography>
         {desc && (
-          <Typography
-            component="div"
-            sx={{ fontSize: 11.5, color: "text.secondary", lineHeight: 1.65 }}
-          >
+          <Typography component="div" sx={{ ...TYPE.sub, color: "text.secondary" }}>
             {desc}
           </Typography>
         )}
       </Box>
-      <Box
-        sx={{
-          // 行与行之间的分隔线交给容器画：行自己不需要知道自己是第几行
-          "& > * + *": {
-            borderTop: "1px solid",
-            borderColor: "divider",
-          },
-        }}
-      >
-        {children}
-      </Box>
+      <Box sx={{ pb: 0.5 }}>{children}</Box>
     </Paper>
   );
 }

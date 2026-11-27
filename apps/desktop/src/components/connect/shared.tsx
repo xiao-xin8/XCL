@@ -6,13 +6,27 @@
  */
 import { useState } from "react";
 import { Box, Button, Stack, Typography, alpha } from "@mui/material";
+import type { Theme } from "@mui/material/styles";
 
 import { BUTTON_SX } from "../../lib/buttons";
 
 /**
+ * 联机页的小标签：淡黄底 + 深金字。
+ *
+ * 房间页头部和房间概览页头部都用它 —— 同一件事（版本 / 人数 / 要不要密码）
+ * 在两个页面上不能长成两种样子。
+ */
+export const ROOM_CHIP_SX = {
+  height: 20,
+  fontSize: 11,
+  bgcolor: (t: Theme) => alpha(t.palette.primary.main, 0.45),
+  color: "brand.ink",
+} as const;
+
+/**
  * 主操作按钮：整行、实心。
  *
- * 复制邀请码是这张卡片唯一要做的事，不能缩成角落里的小字按钮。
+ * 复制房号是这张卡片唯一要做的事，不能缩成角落里的小字按钮。
  */
 export function BigCopy({
   text,

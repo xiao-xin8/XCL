@@ -73,16 +73,11 @@ impl Default for Config {
 
 /// 联机设置。
 ///
-/// 房间身份只在这里：房间名与密码是「这个房间叫什么」，与游戏端口无关 ——
-/// 端口是每次开游戏都可能变的运行时信息，不进房间身份，也不进邀请码。
-/// 记下来是为了「下次开房还是同一个房间」，好友存过的邀请码继续有效。
+/// 房间本身（房名 / 密码 / 版本）在云端，本地不留房间身份 —— 这里的字段
+/// 只管界面侧的引导状态，换台机器登录同一个账号看到的是同一批房间。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ConnectConfig {
-    /// 房间名。可改；空表示还没起过房，第一次创建时随机生成后记下。
-    pub room: String,
-    /// 房间密码。知道它才能进同一个虚拟网；同理首次随机生成后固定。
-    pub secret: String,
     /// 是否已经看过「离线账号进不去」那一次提示。
     ///
     /// 只在第一次创建房间时弹，弹过就记下 —— 这是产品引导，不是状态：
@@ -93,8 +88,6 @@ pub struct ConnectConfig {
 impl Default for ConnectConfig {
     fn default() -> Self {
         Self {
-            room: String::new(),
-            secret: String::new(),
             hint_seen: false,
         }
     }

@@ -4,7 +4,6 @@ import {
   Button,
   CircularProgress,
   Drawer,
-  Fab,
   LinearProgress,
   Paper,
   Stack,
@@ -14,9 +13,10 @@ import {
 } from "@mui/material";
 import DownloadOutlinedIcon from "@mui/icons-material/DownloadOutlined";
 import { useDownloads } from "./DownloadProvider";
+import { FloatingBall } from "./FloatingStack";
 import { useAllTasks } from "../lib/downloadStore";
 import { playEnter } from "../motion/pageMotion";
-import { EASE, CARD_MOTION, FAB_MOTION } from "../motion/tokens";
+import { EASE, CARD_MOTION } from "../motion/tokens";
 import { animationsEnabled } from "../lib/appearance";
 import { formatBytes, formatDuration, formatSpeed } from "../lib/format";
 import type { TaskView } from "../lib/types";
@@ -228,12 +228,8 @@ function TaskCard(props: {
 /**
  * 下载队列的悬浮球。
  *
- * 进出场用 WAAPI 自己管：进场 `scale(0.4) → 1` + 淡入（outBack 弹一下），
- * 退场 `scale(1) → 0.6` + 淡出，退场动画播完才卸载。
- * 参数在 `motion/tokens.ts` 的 `FAB_MOTION`，只动 transform / opacity。
- *
- * 刚弹出来的一小会儿不接点击：它常常正好盖在版本详情的「安装 / 取消」上，
- * 不挡一下会出现「点下载把抽屉点开了」的错觉。
+ * 球本身（进场 / 退场 / 点击保护）在 `FloatingStack` 里统一实现，
+ * 那里还要负责把右下角的多个球排成一列。
  */
 function DownloadBall(props: {
   show: boolean;
@@ -241,110 +237,18 @@ function DownloadBall(props: {
   onClick: () => void;
 }) {
   const { show, percent, onClick } = props;
-  const ref = useRef<HTMLDivElement>(null);
-  const [mounted, setMounted] = useState(show);
-  /** 刚出现的一小会儿不接点击，避免盖住「安装」时被误点开 */
-  const [interactive, setInteractive] = useState(false);
-
-  // 先挂上再播进场；退场要等动画结束才卸载，所以不能反过来
-  useEffect(() => {
-    if (show) setMounted(true);
-  }, [show]);
-
-  useEffect(() => {
-    if (!show) {
-      setInteractive(false);
-      return;
-    }
-    const timer = window.setTimeout(
-      () => setInteractive(true),
-      FAB_MOTION.enterDuration,
-    );
-    return () => window.clearTimeout(timer);
-  }, [show]);
-
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!mounted || !el) return;
-
-    // 关掉动画时不做过渡：直接挂/卸
-    if (!animationsEnabled()) {
-      if (!show) setMounted(false);
-      return;
-    }
-
-    if (show) {
-      const fade = el.animate([{ opacity: 0 }, { opacity: 1 }], {
-        duration: FAB_MOTION.enterFade,
-        easing: EASE.outFluent,
-        fill: "both",
-      });
-      const grow = el.animate(
-        [
-          { transform: `scale(${FAB_MOTION.enterScaleFrom})` },
-          { transform: "scale(1)" },
-        ],
-        {
-          duration: FAB_MOTION.enterDuration,
-          easing: EASE.outBack,
-          fill: "both",
-        },
-      );
-      return () => {
-        fade.cancel();
-        grow.cancel();
-      };
-    }
-
-    const leave = el.animate(
-      [
-        { opacity: 1, transform: "scale(1)" },
-        { opacity: 0, transform: `scale(${FAB_MOTION.exitScaleTo})` },
-      ],
-      {
-        duration: FAB_MOTION.exitDuration,
-        easing: EASE.outFluent,
-        fill: "both",
-      },
-    );
-    leave.finished
-      .then(() => setMounted(false))
-      .catch(() => undefined);
-    return () => leave.cancel();
-  }, [show, mounted]);
-
-  if (!mounted) return null;
 
   return (
-    <Box
-      ref={ref}
-      sx={{
-        position: "fixed",
-        right: 20,
-        bottom: 20,
-        zIndex: 1250,
-        width: 52,
-        height: 52,
-        pointerEvents: interactive ? "auto" : "none",
-      }}
-    >
-      <Fab
-        size="medium"
-        color="primary"
-        onClick={onClick}
-        aria-label="下载任务"
-        sx={{ width: 52, height: 52 }}
-      >
-        <CircularProgress
-          variant="determinate"
-          value={percent}
-          size={52}
-          thickness={2.5}
-          sx={{ position: "absolute", color: "primary.contrastText", opacity: 0.55 }}
-        />
-        <DownloadOutlinedIcon sx={{ fontSize: 22 }} />
-      </Fab>
-    </Box>
+    <FloatingBall show={show} label="下载任务" onClick={onClick}>
+      <CircularProgress
+        variant="determinate"
+        value={percent}
+        size={52}
+        thickness={2.5}
+        sx={{ position: "absolute", color: "primary.contrastText", opacity: 0.55 }}
+      />
+      <DownloadOutlinedIcon sx={{ fontSize: 22 }} />
+    </FloatingBall>
   );
 }
 

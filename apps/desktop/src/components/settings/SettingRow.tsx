@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
-import { Box, Typography } from "@mui/material";
+import { Box, Typography, alpha } from "@mui/material";
+import { TYPE } from "../../type";
 
 /**
  * 设置页的一行：左边标题 + 副文案，右边控件。
@@ -24,14 +25,17 @@ export default function SettingRow(props: {
         gap: block ? 1 : 2,
         px: 2,
         py: 1.25,
+        // 整行 hover：底色跟着强调色走，换主题 / 暗色模式都不用改这里
+        transition: "background-color 150ms ease",
+        "&:hover": { bgcolor: (t) => alpha(t.palette.primary.main, 0.14) },
       }}
     >
       <Box sx={{ flex: 1, minWidth: 0 }}>
-        <Typography sx={{ fontSize: 13.5, lineHeight: 1.6 }}>{title}</Typography>
+        <Typography sx={{ ...TYPE.body }}>{title}</Typography>
         {desc && (
           <Typography
             component="div"
-            sx={{ fontSize: 11.5, color: "text.secondary", lineHeight: 1.65, mt: 0.25 }}
+            sx={{ ...TYPE.sub, color: "text.secondary", mt: 0.25 }}
           >
             {desc}
           </Typography>

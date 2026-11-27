@@ -46,7 +46,7 @@ export type ConnectState = {
   role: string | null;
   /// 房间名，用来认出「还是上次那个房」
   room: string | null;
-  /// 房主的游戏端口（已写进邀请码）。加入方为 null。
+  /// 房主的游戏端口。加入方为 null。
   mcPort: number | null;
   /// 房间里的真人数量（不含自己、不含中继服务器）
   players: number;
@@ -57,7 +57,8 @@ export type ConnectState = {
   bestName: string | null;
   bestLatencyMs: number | null;
   localAddress: string | null;
-  invite: string | null;
+  /** 云端房号 */
+  roomNo: string | null;
   devices: ConnectDevice[];
   error: string | null;
 };
@@ -76,5 +77,10 @@ export function sessionActive(session: ConnectState | null): boolean {
   return session.phase !== "idle" && session.phase !== "failed";
 }
 
-/** 页面内的三个"全屏"视图：入口选择 / 创建 / 加入。房间在看的时候另算一档。 */
-export type ConnectView = "entry" | "create" | "join";
+/**
+ * 页面内的几档视图：大厅 / 创建 / 房间概览。房间在看的时候另算一档。
+ *
+ * 没有「入口」这一步了 —— 大厅就是入口；创建从工具栏进，
+ * 概览从点任意一条房间进（开房 / 加入都在概览页里决定）。
+ */
+export type ConnectView = "lobby" | "create" | "overview" | "settings";

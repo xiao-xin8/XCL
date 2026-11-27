@@ -50,6 +50,7 @@ pub mod modpack;
 pub mod paste;
 pub mod paths;
 pub mod resources;
+pub mod rooms;
 pub mod saves;
 pub mod terrain;
 pub mod skin;

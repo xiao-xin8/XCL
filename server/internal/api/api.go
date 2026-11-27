@@ -22,6 +22,7 @@ import (
 	"github.com/xin-craft/xcl-server/internal/captcha"
 	"github.com/xin-craft/xcl-server/internal/limit"
 	"github.com/xin-craft/xcl-server/internal/mail"
+	"github.com/xin-craft/xcl-server/internal/secure"
 	"github.com/xin-craft/xcl-server/internal/store"
 )
 
@@ -112,6 +113,18 @@ type Server struct {
 	loginLimiter *limit.Limiter
 	userLimiter  *limit.Limiter
 
+	// 联机房间：加入尝试按 IP / 账号分开限速（6 位房号必须防枚举），
+	// 建房按账号限速（房间是永久的，配额之外再加一道频率闸）。
+	joinIPLimiter     *limit.Limiter
+	joinUserLimiter   *limit.Limiter
+	roomCreateLimiter *limit.Limiter
+	// roomBox 加密房间的 net_secret 后落库（密钥在数据目录，不跟着库走）。
+	roomBox *secure.Box
+	// coverDir 是房间封面目录（StateDir/covers，按房号命名）。
+	coverDir string
+	// rooms 是「房间变了」的进程内广播，房间设置 / 会话变化后叫醒长轮询。
+	rooms *roomHub
+
 	// MC 外置登录（Yggdrasil）用。yggTTL 是访问令牌有效期，
 	// yggBase 非空时覆盖 meta 里的自引用地址（不填就按请求头推）。
 	yggTTL  time.Duration
@@ -168,9 +181,24 @@ func New(cfg Config, db *store.Store) *Server {
 		regLimiter:   limit.New(time.Hour, cfg.RegisterPerHour).WithMaxKeys(50000),
 		loginLimiter: limit.New(time.Minute, cfg.LoginPerMinute).WithMaxKeys(50000),
 		userLimiter:  limit.New(time.Minute, cfg.LoginPerUserPerMinute).WithMaxKeys(20000),
-		started:      time.Now(),
-		log:          log,
+		// 加入房间：6 位房号可以被枚举，所以 IP 与账号各一道；建房频率给得宽松，
+		// 真正的约束是「每账号最多 20 个房间」的配额。
+		joinIPLimiter:     limit.New(time.Minute, 15).WithMaxKeys(50000),
+		joinUserLimiter:   limit.New(time.Minute, 20).WithMaxKeys(20000),
+		roomCreateLimiter: limit.New(time.Hour, 10).WithMaxKeys(20000),
+		rooms:             newRoomHub(),
+		started:           time.Now(),
+		log:               log,
 	}
+
+	// 房间密钥：独立文件（0600）。不放进数据库，是为了「库被拖走」时
+	// 至少还有一层 —— net_secret 必须能还原，不能像密码那样只存哈希。
+	roomBox, err := secure.LoadOrCreate(cfg.StateDir, "room.key")
+	if err != nil {
+		panic("api: 无法准备房间密钥：" + err.Error())
+	}
+	s.roomBox = roomBox
+	s.coverDir = filepath.Join(cfg.StateDir, "covers")
 
 	s.yggTTL = cfg.YggTokenTTL
 	if s.yggTTL <= 0 {
@@ -213,6 +241,9 @@ func (s *Server) SetLimitDisabled(v bool) {
 	s.regLimiter.SetDisabled(v)
 	s.loginLimiter.SetDisabled(v)
 	s.userLimiter.SetDisabled(v)
+	s.joinIPLimiter.SetDisabled(v)
+	s.joinUserLimiter.SetDisabled(v)
+	s.roomCreateLimiter.SetDisabled(v)
 }
 
 // Handler 返回路由。
@@ -261,6 +292,21 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/points/delivery-servers", s.handleDeliveryServers)
 	mux.HandleFunc("POST /v1/points/send-item", s.handleSendItem)
 	mux.HandleFunc("POST /v1/points/rename", s.handleRename)
+
+	// 联机房间目录（持久实体：房号永久、房主下线只改 online）
+	mux.HandleFunc("GET /v1/rooms", s.handleRoomsList)
+	mux.HandleFunc("GET /v1/rooms/mine", s.handleRoomsMine)
+	mux.HandleFunc("POST /v1/rooms", s.handleRoomCreate)
+	mux.HandleFunc("GET /v1/rooms/{no}", s.handleRoomGet)
+	mux.HandleFunc("GET /v1/rooms/{no}/wait", s.handleRoomWait)
+	mux.HandleFunc("PATCH /v1/rooms/{no}", s.handleRoomUpdate)
+	mux.HandleFunc("DELETE /v1/rooms/{no}", s.handleRoomDelete)
+	mux.HandleFunc("POST /v1/rooms/{no}/join", s.handleRoomJoin)
+	mux.HandleFunc("POST /v1/rooms/{no}/host", s.handleRoomHost)
+	mux.HandleFunc("POST /v1/rooms/{no}/session", s.handleRoomSession)
+	mux.HandleFunc("DELETE /v1/rooms/{no}/session", s.handleRoomSessionEnd)
+	mux.HandleFunc("PUT /v1/rooms/{no}/cover", s.handleRoomCoverUpload)
+	mux.HandleFunc("GET /v1/rooms/{no}/cover", s.handleRoomCoverGet)
 
 	// 游戏服插件上报（协议与官网 /api/bridge/* 一致，只换地址）
 	mux.HandleFunc("POST /v1/bridge/ingest", s.handleBridgeIngest)

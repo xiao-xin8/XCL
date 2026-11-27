@@ -50,6 +50,7 @@ import { contentConfig, isContentKind } from "../lib/contentKinds";
 import { formatBytes, formatRelativeTime } from "../lib/format";
 import {
   foldersFor,
+  type VersionFolderEntry,
   type VersionFolderKey,
   type VersionManagerKey,
 } from "../lib/versionFolders";
@@ -105,6 +106,83 @@ import type { LaunchLayout } from "./launch/layout";
 // 和启动状态机没有关系，不该占着主文件。
 
 /** 详情面板底部的文件夹入口来自 `lib/versionFolders`，和版本设置子页共用一份。 */
+
+/**
+ * 版本详情底部的一个入口按钮（版本目录 / 存档 / 模组 / 光影 …）。
+ *
+ * 这一排是平分宽度的，入口数量还会变（隔离关掉会多一个「游戏目录」）。
+ * 挤到放不下文字时不再让文字溢出按钮，而是只留图标。
+ *
+ * 判定不是窗口断点：量的是按钮自己的宽度和这段文字的自然宽度，
+ * 所以「版本目录」比「日志」更早变成图标，窗口拖窄到哪一步就切到哪一步。
+ * 按钮宽度由网格的 `1fr` 决定、与内容无关 —— 藏掉文字不会反过来把按钮挤窄，
+ * 不会出现「切过去又切回来」的抖动。
+ */
+function FolderEntryButton(props: {
+  entry: VersionFolderEntry;
+  disabled: boolean;
+  onClick: () => void;
+}) {
+  const { entry, disabled, onClick } = props;
+  const Icon = entry.icon;
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const labelRef = useRef<HTMLSpanElement>(null);
+  /** 文字一旦藏起来就量不到了，所以量到一次就记下来 */
+  const needRef = useRef(0);
+  const [iconOnly, setIconOnly] = useState(false);
+
+  useLayoutEffect(() => {
+    const btn = btnRef.current;
+    if (!btn) return;
+
+    const measure = () => {
+      const text = labelRef.current?.getBoundingClientRect().width ?? 0;
+      if (text > 0) {
+        // 32 ≈ 图标 16 + 图标右边距 4 + 左右内边距 8 + 描边 3 + 一点余量
+        needRef.current = text + 32;
+      }
+      const need = needRef.current;
+      if (need > 0) setIconOnly(btn.clientWidth < need);
+    };
+
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(btn);
+    return () => observer.disconnect();
+  }, []);
+
+  return (
+    <Button
+      ref={btnRef}
+      size="small"
+      variant="outlined"
+      disabled={disabled}
+      onClick={onClick}
+      startIcon={iconOnly ? undefined : <Icon sx={{ fontSize: 16 }} />}
+      // 只剩图标时用原生提示兜住「这是啥」
+      aria-label={iconOnly ? entry.label : undefined}
+      title={iconOnly ? entry.label : undefined}
+      sx={{
+        fontSize: 13,
+        fontWeight: 500,
+        minHeight: 38,
+        minWidth: 0,
+        py: 0.75,
+        px: 0.5,
+        justifyContent: "center",
+        // 放得下就一行，放不下由上面的逻辑切成图标，永远不换行
+        whiteSpace: "nowrap",
+        "& .MuiButton-startIcon": { mr: 0.5 },
+      }}
+    >
+      {iconOnly ? (
+        <Icon sx={{ fontSize: 18 }} />
+      ) : (
+        <span ref={labelRef}>{entry.label}</span>
+      )}
+    </Button>
+  );
+}
 
 export default function LaunchPage() {
   const { status, logs, starting, running, start, clearLogs } = useLaunch();
@@ -955,35 +1033,17 @@ export default function LaunchPage() {
                   gridAutoColumns: "minmax(0, 1fr)",
                 }}
               >
-                {foldersFor(current, isolation?.enabled === true).map(
-                  ({ key, label, icon: Icon, page }) => (
-                    <Button
-                      key={key}
-                      size="small"
-                      variant="outlined"
-                      startIcon={<Icon sx={{ fontSize: 16 }} />}
-                      disabled={!current.valid && key !== "version"}
-                      onClick={() => {
-                        if (page) openSubPage(page);
-                        else void openFolder(key);
-                      }}
-                      sx={{
-                        fontSize: 13,
-                        fontWeight: 500,
-                        minHeight: 38,
-                        minWidth: 0,
-                        py: 0.75,
-                        px: 0.5,
-                        justifyContent: "center",
-                        // 一排挤下五个时标签不许换行，宁可让容器裁掉
-                        whiteSpace: "nowrap",
-                        "& .MuiButton-startIcon": { mr: 0.5 },
-                      }}
-                    >
-                      {label}
-                    </Button>
-                  ),
-                )}
+                {foldersFor(current, isolation?.enabled === true).map((entry) => (
+                  <FolderEntryButton
+                    key={entry.key}
+                    entry={entry}
+                    disabled={!current.valid && entry.key !== "version"}
+                    onClick={() => {
+                      if (entry.page) openSubPage(entry.page);
+                      else void openFolder(entry.key);
+                    }}
+                  />
+                ))}
               </Box>
             </Paper>
           )}

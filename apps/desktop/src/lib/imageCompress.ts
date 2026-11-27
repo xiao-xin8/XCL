@@ -32,3 +32,21 @@ export async function compressAvatar(file: File): Promise<Uint8Array> {
     bitmap.close();
   }
 }
+
+/**
+ * 房间封面：最长边缩到 256，重编码 WebP。
+ *
+ * 和头像同一套做法，但不沿用函数名 —— 服务端对封面只认 WebP（头像还容许
+ * PNG/JPEG），两件事的约束不同，将来改一个不该顺手改到另一个。
+ */
+export async function compressRoomCover(file: File): Promise<Uint8Array> {
+  const bitmap = await createImageBitmap(file);
+  try {
+    const scale = Math.min(1, 256 / Math.max(bitmap.width, bitmap.height));
+    const w = Math.max(1, Math.round(bitmap.width * scale));
+    const h = Math.max(1, Math.round(bitmap.height * scale));
+    return await toWebpBytes(bitmap, w, h);
+  } finally {
+    bitmap.close();
+  }
+}

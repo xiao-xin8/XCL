@@ -260,6 +260,52 @@ CREATE TABLE IF NOT EXISTS bridge_commands (
   done_at    INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_bridge_commands_status ON bridge_commands(status, created_at);
+
+-- 联机房间：持久实体，不是一次会话。
+--
+-- 和常见做法最大的区别：房间建了就一直存在，房主下线只把 online 置 0，
+-- 不删行、不做过期清理。所以「房号」是永久的，界面上要区分「房主在/不在」，
+-- 而不是「房间存在/不存在」。
+--
+-- net_name / net_secret 是真正给 EasyTier 组网用的身份，由服务端随机生成，
+-- 用户看不到；用户填的房名和密码只是「人」这一层的标签与门禁。
+-- net_secret 存的是密文（见 internal/secure），因为它必须能还原成原文下发。
+--
+-- deleted 是软删：删掉的房号 30 天内仍占位，避免旧房号指到别人新建的房间。
+CREATE TABLE IF NOT EXISTS rooms (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  no             TEXT    NOT NULL,
+  name           TEXT    NOT NULL,
+  -- 房间介绍：只在房间概览页展示的一段话，可为空。
+  description    TEXT    NOT NULL DEFAULT '',
+  is_private     INTEGER NOT NULL DEFAULT 0,
+  password_hash  TEXT    NOT NULL DEFAULT '',
+  net_name       TEXT    NOT NULL,
+  net_secret     TEXT    NOT NULL,
+  cover          TEXT    NOT NULL DEFAULT '',
+  game_version   TEXT    NOT NULL DEFAULT '',
+  loader         TEXT    NOT NULL DEFAULT '',
+  max_players    INTEGER NOT NULL DEFAULT 8,
+  online         INTEGER NOT NULL DEFAULT 0,
+  players        INTEGER NOT NULL DEFAULT 0,
+  host_ip        TEXT    NOT NULL DEFAULT '',
+  mc_port        INTEGER NOT NULL DEFAULT 0,
+  node           TEXT    NOT NULL DEFAULT '',
+  session_id     TEXT    NOT NULL DEFAULT '',
+  session_started_at INTEGER NOT NULL DEFAULT 0,
+  deleted        INTEGER NOT NULL DEFAULT 0,
+  created_at     INTEGER NOT NULL,
+  updated_at     INTEGER NOT NULL,
+  -- 每次写（改名 / 改设置 / 开会话 / 关房 / 换封面）都 +1。
+  -- 客户端的「变化通知」靠它判断：数字变了才推，不用自己比对整份内容。
+  revision       INTEGER NOT NULL DEFAULT 0,
+  last_online_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_rooms_no ON rooms(no);
+CREATE INDEX IF NOT EXISTS idx_rooms_owner  ON rooms(owner_id, created_at);
+-- 大厅列表的默认排序：在线优先、最近开过房的靠前
+CREATE INDEX IF NOT EXISTS idx_rooms_lobby  ON rooms(deleted, online, last_online_at);
 `
 
 // Open 打开（必要时创建）数据库。
@@ -358,7 +404,31 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("建 email 索引：%w", err)
 		}
 	}
-	// 补历史账号的 UUID：按 offline 规则从当前名字算一次，之后固定不动。
+	// 房间的写入计数列。rooms 是后来才加的表，老库里的 rooms 没有这一列，
+	// 而它参与所有查询 —— 不补就会在 SELECT 上直接报 no such column。
+	roomsHasRev, err := s.hasColumn("rooms", "revision")
+	if err != nil {
+		return err
+	}
+	if !roomsHasRev {
+		if _, err := s.db.Exec(
+			`ALTER TABLE rooms ADD COLUMN revision INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("给 rooms 加 revision 列：%w", err)
+		}
+	}
+
+	// 房间介绍列：同样是后加的列，老库得补。
+	roomsHasDesc, err := s.hasColumn("rooms", "description")
+	if err != nil {
+		return err
+	}
+	if !roomsHasDesc {
+		if _, err := s.db.Exec(
+			`ALTER TABLE rooms ADD COLUMN description TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("给 rooms 加 description 列：%w", err)
+		}
+	}
+
 	rows, err := s.db.Query(`SELECT id, username FROM users WHERE uuid = ''`)
 	if err != nil {
 		return fmt.Errorf("查缺少 UUID 的账号：%w", err)
@@ -490,7 +560,8 @@ func (s *Store) Appearance(userID int64) (Appearance, error) {
 // SetTexture 写入皮肤或披风的 hash（空串表示卸下），同时记录模型。
 //
 // 只更新指定的那一列：换皮肤不该把披风顺手清掉。
-func (s *Store) SetTexture(userID int64, kind, hash, model string) error {	col := "skin_hash"
+func (s *Store) SetTexture(userID int64, kind, hash, model string) error {
+	col := "skin_hash"
 	if kind == "cape" {
 		col = "cape_hash"
 	}

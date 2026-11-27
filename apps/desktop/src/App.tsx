@@ -6,6 +6,8 @@ import LaunchPage from "./components/LaunchPage";
 import Loading from "./components/Loading";
 import WindowResizeZones from "./components/WindowResizeZones";
 import DownloadDock from "./components/DownloadDock";
+import RoomDock from "./components/RoomDock";
+import { FloatingStack } from "./components/FloatingStack";
 import { DownloadProvider } from "./components/DownloadProvider";
 import ErrorBoundary from "./components/ErrorBoundary";
 import Wallpaper from "./components/Wallpaper";
@@ -14,7 +16,7 @@ import { UpdateProvider } from "./components/UpdateProvider";
 import { useUpdateState } from "./lib/updateContext";
 import { ToastProvider } from "./components/Toast";
 import PageTransition from "./motion/PageTransition";
-import { bindNavigate } from "./lib/appNav";
+import { bindNavigate, publishNav } from "./lib/appNav";
 import { createAppTheme, type ThemeMode } from "./theme";
 import { animationsEnabled, setAppearance, useAppearance } from "./lib/appearance";
 import type { AppConfig, StartPage } from "./lib/types";
@@ -115,6 +117,11 @@ export default function App(props: {
    * 切页动画不用管：`PageTransition` 认的是 `nav` 的变化，这里只负责改状态。
    */
   useEffect(() => bindNavigate(setNav), []);
+
+  // 当前页签的镜像：右下角的联机悬浮球靠它判断「现在是不是就停在联机页」
+  useEffect(() => {
+    publishNav(nav);
+  }, [nav]);
 
   // themeMode = system 时跟随操作系统
   useEffect(() => {
@@ -239,8 +246,14 @@ export default function App(props: {
                   </Box>
                   {/* 窗口边缘缩放热区：自绘标题栏下把原生 resize 边框加宽到好瞄 */}
                   <WindowResizeZones />
-                  {/* 下载任务统一入口：右下角悬浮球 + 右侧抽屉 */}
-                  <DownloadDock />
+                  {/*
+                    右下角的球统一排队：下载球贴角落，联机球排在它上面。
+                    先渲染的贴右下角（`column-reverse`），所以下载球在前。
+                  */}
+                  <FloatingStack>
+                    <DownloadDock />
+                    <RoomDock />
+                  </FloatingStack>
                 </UpdateGate>
               </ErrorBoundary>
             </LaunchProvider>
