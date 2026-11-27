@@ -432,11 +432,10 @@ impl AppState {
         auto: bool,
         emit: UpdateSink,
     ) -> Result<UpdateView, AppError> {
-        // 强制状态下也别联网：已经有结论了，查了只会闪一下
-        if self.update.snapshot().forced {
-            return Ok(self.update.snapshot());
-        }
-
+        // 强制状态只说明「必须装到某个版本」，不代表清单已经在手上：
+        // 进程重启后内存里只有从配置恢复的 force，`phase` 还是 idle、也没有 manifest。
+        // 这里如果因为 forced 直接返回快照，弹窗就会永远停在 idle —— 只剩一个
+        // 点了没反应的按钮，人被困在更新页里出不去。所以无论强不强制都照常联网。
         let config = self.config();
         // 地址在构建期由 `bake.toml [update] manifestUrl` 注入。
         // 空说明这个构建没有更新服务（自己编译的、别人的 fork）：
