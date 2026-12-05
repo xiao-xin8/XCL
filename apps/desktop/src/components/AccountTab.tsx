@@ -17,6 +17,8 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import AccountCircleOutlined from "@mui/icons-material/AccountCircleOutlined";
 import PaletteOutlined from "@mui/icons-material/PaletteOutlined";
+import EmojiEventsOutlined from "@mui/icons-material/EmojiEventsOutlined";
+import StorefrontOutlined from "@mui/icons-material/StorefrontOutlined";
 import RefreshIcon from "@mui/icons-material/Refresh";
 import LogoutIcon from "@mui/icons-material/Logout";
 import PhotoCameraOutlined from "@mui/icons-material/PhotoCameraOutlined";
@@ -38,6 +40,8 @@ import ConnectLoginDialog, {
 } from "./ConnectLoginDialog";
 import PlayerStatsPanel, { InventoryBrowser } from "./account/PlayerStatsPanel";
 import AppearanceSection from "./account/AppearanceSection";
+import PointsTasksSection from "./account/PointsTasksSection";
+import RedeemShopSection from "./account/RedeemShopSection";
 import { compressAvatar } from "../lib/imageCompress";
 import ChangePasswordDialog from "./account/ChangePasswordDialog";
 import ErrorState from "./ErrorState";
@@ -53,12 +57,14 @@ import { useToast } from "./Toast";
  * 「管理账号」，两边不要混。未登录时和联机页一样只摆一张登录卡，
  * 侧边栏与其它内容一概不出现。
  *
- * 「积分任务」「兑换仓库」两个入口暂时下线（后端接口仍在，官网照常用）；
- * 客户端从未接过这两个接口，所以这边没有状态，不存在两边不同步的问题。
+ * 「积分任务」已接上（签到 / 每日任务 / 积分明细，规则与官网任务中心一致）；
+ * 「兑换仓库」还没做，等下一轮 —— 目录与价格以 xcld 的 `/v1/points/catalog` 为准。
  */
 const SECTIONS = [
   { key: "info", label: "账号信息", icon: AccountCircleOutlined },
   { key: "appearance", label: "外观管理", icon: PaletteOutlined },
+  { key: "points", label: "积分任务", icon: EmojiEventsOutlined },
+  { key: "shop", label: "兑换商店", icon: StorefrontOutlined },
 ] as const;
 
 type SectionKey = (typeof SECTIONS)[number]["key"];
@@ -94,17 +100,18 @@ function InfoTile({
       <Typography sx={{ fontSize: 10.5, color: "text.secondary", mb: 0.25, display: "block" }}>
         {label}
       </Typography>
-      <Typography
-        title={value}
-        sx={{
-          fontSize: 12.5,
-          fontWeight: 600,
-          wordBreak: "break-all",
-          fontFamily: mono ? "ui-monospace, Menlo, monospace" : undefined,
-        }}
-      >
-        {value}
-      </Typography>
+      <Tooltip title={value} arrow placement="top">
+        <Typography
+          sx={{
+            fontSize: 12.5,
+            fontWeight: 600,
+            wordBreak: "break-all",
+            fontFamily: mono ? "ui-monospace, Menlo, monospace" : undefined,
+          }}
+        >
+          {value}
+        </Typography>
+      </Tooltip>
     </Box>
   );
 }
@@ -429,6 +436,10 @@ export default function AccountTab() {
                     onRefresh={() => void refresh()}
                     onLogout={() => void logout()}
                   />
+                ) : key === "points" ? (
+                  <PointsTasksSection onGoShop={() => setSection("shop")} />
+                ) : key === "shop" ? (
+                  <RedeemShopSection onSignedOut={() => void loadAccount()} />
                 ) : (
                   <AppearanceSection
                     appearance={appearance}
@@ -657,12 +668,12 @@ function ServerStatsSection({
   error: AppError | null;
   onReload: () => void;
 }) {
-  // 加载中：先不摆卡片，转圈直接摊在页面背景上 —— 卡片只在有真实数据时出现，
-  // 否则会先冒出一张空卡、数据到了再撑开（UI.md §3）。
+  // 加载中：先不摆卡片，只放一个小圈摊在页面背景上 —— 这块数据不大，
+  // 用整页那个大加载环会显得这一屏卡住了；卡片只在有真实数据时出现。
   if (!ready) {
     return (
-      <Box sx={{ py: 5, display: "grid", placeItems: "center" }}>
-        <Loading />
+      <Box sx={{ py: 3, display: "grid", placeItems: "center" }}>
+        <CircularProgress size={18} />
       </Box>
     );
   }

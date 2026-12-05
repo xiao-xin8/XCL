@@ -70,6 +70,26 @@ impl AppState {
         out
     }
 
+    /// 一批物品的中文名，给背包里的悬浮提示用。
+    ///
+    /// 物品和方块在同一份语言表里分两个前缀：装备/工具在 `item.minecraft.*`，
+    /// 能放置的东西（原木、石头这类）在 `block.minecraft.*`。先查物品再查方块，
+    /// 都没有就原样返回注册名 —— 模组物品本来就没有原版译名。
+    pub fn item_labels(&self, types: &[String]) -> HashMap<String, String> {
+        let table = zh_cn_table(self.layout.root());
+        let mut out = HashMap::with_capacity(types.len());
+        for raw in types {
+            let bare = bare_name(raw);
+            let label = table
+                .get(&format!("item.minecraft.{bare}"))
+                .or_else(|| table.get(&format!("block.minecraft.{bare}")))
+                .cloned()
+                .unwrap_or_else(|| bare.to_string());
+            out.insert(bare.to_string(), label);
+        }
+        out
+    }
+
     /// 批量取方块贴图 + 中文名。传进来的名字可以是 `minecraft:stone` 或 `stone`。
     pub fn block_textures(
         &self,

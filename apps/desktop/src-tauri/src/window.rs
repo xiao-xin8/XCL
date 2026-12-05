@@ -32,6 +32,40 @@ static REBUILD_STARTED_MS: AtomicU64 = AtomicU64::new(0);
 /// 正常重建（建 WebView + 恢复位置 + show）在几百毫秒内完成，10 秒足够宽松。
 const REBUILD_TIMEOUT_MS: u64 = 10_000;
 
+/// 等前端首帧的上限。前端挂了（白屏、脚本报错）也不能让窗口永远不出来。
+const SHOW_FALLBACK_MS: u64 = 2_000;
+
+/// 主窗口露过面没有。每次重新挂起（启动、重建）都要复位。
+static SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// 挂一次「首帧之后再显示」。
+///
+/// 窗口在 conf 里是 `visible:false`，恢复完尺寸/位置仍然藏着：WebView 还没画过
+/// 一帧就显示，会先露出纯色底，最大化启动时还要连带播一次动画 —— 表现就是
+/// 「黑窗口弹一下再全屏」。前端渲染完成会调 `app_ready` 立刻显示；这里只负责
+/// 兜底，超时到点无条件显示。
+pub fn arm_show(app: &AppHandle) {
+    SHOWN.store(false, Ordering::SeqCst);
+    let handle = app.clone();
+    // 纯 sleep，不值得占一个 async 任务；这个线程只活两秒
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(SHOW_FALLBACK_MS));
+        show_now(&handle);
+    });
+}
+
+/// 显示主窗口。幂等：重复调用（前端信号 + 兜底超时）只会生效一次。
+pub fn show_now(app: &AppHandle) {
+    let Some(window) = app.get_webview_window(MAIN_LABEL) else {
+        return;
+    };
+    if SHOWN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -134,8 +168,9 @@ fn build(app: &AppHandle) -> tauri::Result<()> {
                 tracing::warn!(?err, "恢复窗口状态失败，使用默认尺寸");
             }
         }
-        let _ = window.show();
-        let _ = window.set_focus();
+        // 重建出来的窗口同样等前端首帧再显示：页面会重新加载一遍，
+        // 加载完自然会调 `app_ready`。
+        arm_show(&handle);
     });
     Ok(())
 }

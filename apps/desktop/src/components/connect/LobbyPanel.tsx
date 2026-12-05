@@ -74,8 +74,11 @@ export function LobbyPanel(props: {
   onOpen: (room: RoomSummary) => void;
   /** 本地会话正开着的房号；没有就是 null */
   localRoomNo: string | null;
+  /** 有没有登录态：没登录也能看公开大厅，只是「我的房间」要登录 */
+  signedIn: boolean;
+  onNeedLogin: () => void;
 }) {
-  const { onCreate, onOpen, localRoomNo } = props;
+  const { onCreate, onOpen, localRoomNo, signedIn, onNeedLogin } = props;
   const [tab, setTab] = useState<Tab>("public");
   const [input, setInput] = useState("");
   const [query, setQuery] = useState("");
@@ -113,6 +116,12 @@ export function LobbyPanel(props: {
         setError(null);
       }
       try {
+        // 「我的房间」是登录态才有的东西：没登录就直接空着，别发一个必然 401 的请求
+        if (tab === "mine" && !signedIn) {
+          setRooms([]);
+          setError(null);
+          return;
+        }
         const next =
           tab === "public"
             ? (await roomsList(query, 1, false)).items
@@ -136,7 +145,7 @@ export function LobbyPanel(props: {
         if (!silent) setLoading(false);
       }
     },
-    [tab, query],
+    [tab, query, signedIn],
   );
 
   // 切 Tab / 改搜索词：先用缓存顶上，30 秒内不再发请求，过期则后台刷新
@@ -210,7 +219,9 @@ export function LobbyPanel(props: {
       ? query
         ? `没有找到叫「${query}」的房间`
         : "大厅里还没有房间。你可以先建一个，它会一直留着。"
-      : "你还没有房间。建一个之后，别人在大厅里就能看到。";
+      : !signedIn
+        ? "登录后才能看到自己的房间。"
+        : "你还没有房间。建一个之后，别人在大厅里就能看到。";
 
   return (
     <Box sx={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
@@ -278,9 +289,24 @@ export function LobbyPanel(props: {
             ) : error ? (
               <ErrorState variant="banner" error={error} onRetry={() => void load()} />
             ) : rooms.length === 0 ? (
-              <Typography sx={{ fontSize: 12.5, color: "text.secondary", p: 1.5 }}>
-                {emptyText}
-              </Typography>
+              <Box
+                sx={{
+                  p: 1.5,
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "flex-start",
+                  gap: 1,
+                }}
+              >
+                <Typography sx={{ fontSize: 12.5, color: "text.secondary" }}>
+                  {emptyText}
+                </Typography>
+                {tab === "mine" && !signedIn && (
+                  <Button variant="contained" sx={BUTTON_SX} onClick={onNeedLogin}>
+                    登录 / 注册
+                  </Button>
+                )}
+              </Box>
             ) : (
               <Box
                 ref={listRef}

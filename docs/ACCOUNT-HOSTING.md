@@ -42,8 +42,8 @@ XCL 客户端 ──TCP────> 桥接地址:11010 ────────
 | 进程 | `/opt/xcld/xcld`，systemd `xcld.service`（`User=xcld`，`ProtectSystem=strict`） |
 | HTTP | `127.0.0.1:8081`，仅回环；外网经 cloudflared 隧道（**token 模式，ingress 只能在 CF 面板改**） |
 | 桥接 | `0.0.0.0:11010`，对外裸 TCP，上游 `127.0.0.1:11011`（easytier-core，仅 tcp） |
-| 配置/密钥 | `/etc/xcld/xcld.env`（`XCL_SIGN_KEY` / `XCL_SIGN_PUBKEY` / `XCL_POW_SEED` / `XCL_BRIDGE_ADVERTISE` / `XCL_TURNSTILE_*`），chmod 640 |
-| 数据 | `/var/lib/xcld/xcl.db`（SQLite，2026-11-22 实测 **36 KB，users=3**） |
+| 配置/密钥 | `/etc/xcld/xcld.env`（chmod 640）：`XCL_SIGN_KEY` / `XCL_SIGN_PUBKEY` / `XCL_POW_SEED` / `XCL_BRIDGE_ADVERTISE` / `XCL_PUBLIC_ADDR` / `XCL_YGG_BASE_URL` / `XCL_INTERNAL_SECRET` / `XCL_BRIDGE_SECRET` / `XCL_CORS_ORIGINS` / `XCL_TURNSTILE_*` / `XCL_RESEND_*` / `XCL_SITE_NAME` |
+| 数据 | `/var/lib/xcld/`：`xcl.db`（SQLite）+ `room.key` + `skins/` + `covers/` + `cooling.json` |
 | 客户端内置地址 | `bake.toml` → `accountServer = https://xclapi.xiaoxinhub.com`，构建期烘进 `baked.rs` |
 | 熔断 | `RestartPreventExitStatus=75` + `xcld-recover.timer`（按 `cooling.json` 递增冷却） |
 

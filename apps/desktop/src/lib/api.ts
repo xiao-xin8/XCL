@@ -46,6 +46,17 @@ export function peek<T>(command: string, args: Record<string, unknown> = {}): T 
   return entry?.data as T | undefined;
 }
 
+/**
+ * 缓存已经放了多久（毫秒）；没有这条缓存返回 `undefined`。
+ *
+ * 和 `peek` 的区别：`peek` 不看有效期，过期了也照给；这里让调用方自己判断
+ * 「这份旧数据还能不能用」——比如过期时宁可直接显示加载动画，而不是拿旧数字糊一下。
+ */
+export function peekAge(command: string, args: Record<string, unknown> = {}): number | undefined {
+  const entry = store.get(makeKey(command, args));
+  return entry ? Date.now() - entry.at : undefined;
+}
+
 /** 命令式取数据：命中缓存直接返回，否则发请求并缓存。 */
 export async function apiGet<T>(
   command: string,
@@ -91,10 +102,4 @@ export function invalidate(command: string): void {
   for (const key of [...store.keys()]) {
     if (key.startsWith(prefix)) store.delete(key);
   }
-}
-
-/** 清空全部前端缓存。 */
-export function clearApiCache(): void {
-  store.clear();
-  inflight.clear();
 }

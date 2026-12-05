@@ -555,6 +555,357 @@ pub async fn server_stats(state: &AppState) -> Result<serde_json::Value, AppErro
     parse_json(resp).await
 }
 
+// ---------- 积分 / 签到 ----------
+//
+// 规则全在服务端：连签周期、每档奖励、每日上限、时长换算都由接口下发，
+// 这里一个数值都不写死 —— 改经济体系不该牵动客户端。
+
+/// 任务中心（`GET /v1/points/tasks`）。
+///
+/// 这个接口带副作用：进页面时服务端会顺手结算「每日在线」与「在线时长」奖励，
+/// 所以前端既不能长缓存，也不能在重挂时重复调用（见 `PointsTasksSection`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PointsTasks {
+    pub points: i64,
+    pub total_earned: i64,
+    pub checkin_count: i64,
+    pub streak_days: i64,
+    pub already_checkin_today: bool,
+    pub tasks: PointsTaskList,
+    pub rename_cards: i64,
+    pub rename_card_cost: i64,
+    /// 最近 20 条，新到旧；更早的由服务端保留 90 天后自行清理。
+    pub history: Vec<PointsLedgerRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PointsTaskList {
+    pub checkin: CheckinTask,
+    pub public_texture: PublicTextureTask,
+    pub online: OnlineTask,
+    pub playtime: PlaytimeTask,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckinTask {
+    pub done: bool,
+    pub streak: i64,
+    /// 连签周期（当前 7 天）。
+    pub cycle: i64,
+    pub base_points: i64,
+    pub bonus_points: i64,
+    /// 本轮已签天数（`streak % cycle`，满一轮归零）。
+    pub progress: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicTextureTask {
+    pub count: i64,
+    pub max: i64,
+    pub points_each: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnlineTask {
+    pub done: bool,
+    pub points: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaytimeTask {
+    pub total_sec: i64,
+    /// 已经发过奖励的时长水位（只增不回退）。
+    pub awarded_sec: i64,
+    pub points_per_chunk: i64,
+    pub chunk_sec: i64,
+    /// 本次进页面刚补发的分（没有就是 0）。
+    pub gained_now: i64,
+}
+
+/// 一条积分流水。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PointsLedgerRow {
+    pub amount: i64,
+    /// `checkin` / `streak_bonus` / `public_texture` / `online` / `playtime` /
+    /// `admin_grant` / `redeem`。前端只做中文映射，不认识的原样显示。
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Unix 毫秒（与其它接口的秒不同，这里按服务端原样给）。
+    ///
+    /// 服务端这个字段叫 `created_at`（snake），前端按项目惯例用 camelCase，
+    /// 所以只给反序列化换名，序列化仍走容器的 camelCase。
+    #[serde(rename(deserialize = "created_at"))]
+    pub created_at: i64,
+}
+
+/// 一次签到的结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckinResult {
+    pub ok: bool,
+    /// 已经签过（服务端回 200，不是错误）。
+    #[serde(default)]
+    pub already: bool,
+    #[serde(default)]
+    pub gained: i64,
+    #[serde(default)]
+    pub streak: i64,
+    #[serde(default)]
+    pub bonus: bool,
+    pub points: i64,
+    #[serde(default)]
+    pub checkin_count: i64,
+    #[serde(default)]
+    pub streak_days: i64,
+}
+
+/// 任务中心总览。会顺带结算奖励，所以调用方要当作「一次性动作」用。
+pub async fn points_tasks(state: &AppState) -> Result<PointsTasks, AppError> {
+    let (base, token) = token_or_err(state, "查看积分任务")?;
+    let url = format!("{base}/v1/points/tasks");
+    authed_json(
+        state,
+        client().get(&url).bearer_auth(token),
+        "读取积分任务",
+    )
+    .await
+}
+
+/// 每日签到。重复签到也返回成功结构（`already = true`），不当错误处理。
+pub async fn points_checkin(state: &AppState) -> Result<CheckinResult, AppError> {
+    let (base, token) = token_or_err(state, "签到")?;
+    let url = format!("{base}/v1/points/checkin");
+    authed_json(
+        state,
+        client()
+            .post(&url)
+            .bearer_auth(token)
+            .json(&serde_json::json!({})),
+        "签到",
+    )
+    .await
+}
+
+// ---------- 积分商店 / 仓库 ----------
+//
+// 官网 `functions/api/points/*` 全部已下线（410），xcld 是唯一权威。
+// 目录、余额、背包、发货、改名六件事都从这里出去，数值一个都不在客户端写死。
+
+/// 积分账户总览（`GET /v1/points`）。比任务接口轻，不带流水与结算副作用。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PointsOverview {
+    pub points: i64,
+    pub total_earned: i64,
+    pub checkin_count: i64,
+    pub streak_days: i64,
+    pub today_checked_in: bool,
+    pub public_texture_today: i64,
+    pub public_texture_max: i64,
+    pub rename_cards: i64,
+}
+
+/// 兑换目录的一项。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogItem {
+    pub key: String,
+    /// `tool`（站内道具，如改名卡）或 `item`（游戏物品，要走发货）。
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub name: String,
+    pub desc: String,
+    pub cost: i64,
+    #[serde(default)]
+    pub icon: String,
+    /// 只有 `item` 类有：`{ item, count }`，客户端不解析，原样带着。
+    #[serde(default)]
+    pub payload: Option<serde_json::Value>,
+}
+
+/// 背包里的一件东西。
+///
+/// 服务端这批字段是 snake_case（`item_type` / `used_at` …），前端惯例是 camelCase，
+/// 所以只给反序列化换名，序列化仍走容器的 camelCase。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultItem {
+    pub id: String,
+    pub item: String,
+    #[serde(rename(deserialize = "item_type"))]
+    pub item_type: String,
+    #[serde(default)]
+    pub payload: Option<String>,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub desc: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default, rename(deserialize = "ref_id"))]
+    pub ref_id: String,
+    #[serde(default, rename(deserialize = "server_id"))]
+    pub server_id: String,
+    /// 发货指令状态：`pending` / `issued` / `done` / `failed`；没关联指令时为空串。
+    #[serde(default, rename(deserialize = "ref_status"))]
+    pub ref_status: String,
+    /// Unix **秒**（与 `created_at` 的毫秒不同，别再乘一次）。
+    #[serde(default, rename(deserialize = "used_at"))]
+    pub used_at: i64,
+    /// Unix **毫秒**。
+    #[serde(default, rename(deserialize = "created_at"))]
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedeemResult {
+    pub message: String,
+    pub points: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryServer {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendItemResult {
+    pub message: String,
+    #[serde(default, rename(deserialize = "refId"))]
+    pub ref_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenameResult {
+    pub message: String,
+    /// 服务端改名后作废了全部会话，客户端要跟着登出。
+    #[serde(default)]
+    pub logout: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct CatalogResponse {
+    items: Vec<CatalogItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VaultResponse {
+    items: Vec<VaultItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeliveryServersResponse {
+    servers: Vec<DeliveryServer>,
+}
+
+/// 账户总览（余额、累计、改名卡数量）。
+pub async fn points_overview(state: &AppState) -> Result<PointsOverview, AppError> {
+    let (base, token) = token_or_err(state, "查看积分")?;
+    let url = format!("{base}/v1/points");
+    authed_json(state, client().get(&url).bearer_auth(token), "读取积分").await
+}
+
+/// 兑换目录。公开接口，但这里仍带令牌 —— 进商店本来就要求登录。
+pub async fn points_catalog(state: &AppState) -> Result<Vec<CatalogItem>, AppError> {
+    let (base, token) = token_or_err(state, "查看兑换目录")?;
+    let url = format!("{base}/v1/points/catalog");
+    let resp: CatalogResponse = authed_json(
+        state,
+        client().get(&url).bearer_auth(token),
+        "读取兑换目录",
+    )
+    .await?;
+    Ok(resp.items)
+}
+
+/// 我的仓库。
+pub async fn points_vault(state: &AppState) -> Result<Vec<VaultItem>, AppError> {
+    let (base, token) = token_or_err(state, "查看仓库")?;
+    let url = format!("{base}/v1/points/vault");
+    let resp: VaultResponse =
+        authed_json(state, client().get(&url).bearer_auth(token), "读取仓库").await?;
+    Ok(resp.items)
+}
+
+/// 兑换一件。余额不足时服务端回 400 `insufficient`。
+pub async fn points_redeem(state: &AppState, item: &str) -> Result<RedeemResult, AppError> {
+    let (base, token) = token_or_err(state, "兑换")?;
+    let url = format!("{base}/v1/points/redeem");
+    authed_json(
+        state,
+        client()
+            .post(&url)
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "item": item })),
+        "兑换",
+    )
+    .await
+}
+
+/// 可发货的服务器（只含接入本站鉴权的服）。
+pub async fn points_delivery_servers(state: &AppState) -> Result<Vec<DeliveryServer>, AppError> {
+    let (base, token) = token_or_err(state, "查看可发货服务器")?;
+    let url = format!("{base}/v1/points/delivery-servers");
+    let resp: DeliveryServersResponse = authed_json(
+        state,
+        client().get(&url).bearer_auth(token),
+        "读取可发货服务器",
+    )
+    .await?;
+    Ok(resp.servers)
+}
+
+/// 把仓库里的游戏物品发到指定服务器。物品会入队，玩家上线后到货。
+pub async fn points_send_item(
+    state: &AppState,
+    item_id: &str,
+    server_id: &str,
+) -> Result<SendItemResult, AppError> {
+    let (base, token) = token_or_err(state, "发送物品")?;
+    let url = format!("{base}/v1/points/send-item");
+    authed_json(
+        state,
+        client()
+            .post(&url)
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "itemId": item_id, "serverId": server_id })),
+        "发送物品",
+    )
+    .await
+}
+
+/// 用改名卡改名。成功后账号名变了、全部登录态已作废，调用方必须让用户重新登录。
+pub async fn points_rename(
+    state: &AppState,
+    profile_id: &str,
+    new_name: &str,
+) -> Result<RenameResult, AppError> {
+    let (base, token) = token_or_err(state, "改名")?;
+    let url = format!("{base}/v1/points/rename");
+    authed_json(
+        state,
+        client()
+            .post(&url)
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "profileId": profile_id, "newName": new_name })),
+        "改名",
+    )
+    .await
+}
+
 // ---------- 外观：皮肤 / 披风 / 头像 / 素材库 ----------
 //
 // 这些接口都在 xcld（`/v1/account/*`），和官网角色页共用同一份实现。
@@ -597,36 +948,6 @@ pub async fn appearance(state: &AppState) -> Result<AppearanceView, AppError> {
     authed_json(state, req, "读取外观").await
 }
 
-/// 上传皮肤 / 披风。`kind` = `skin`|`cape`，`model` = `default`|`slim`；
-/// `remove=true` 时卸下，不读文件。
-pub async fn upload_skin(
-    state: &AppState,
-    path: &str,
-    kind: &str,
-    model: &str,
-    remove: bool,
-) -> Result<serde_json::Value, AppError> {
-    let (base, token) = token_or_err(state, "上传外观")?;
-    let kind = if kind == "cape" { "cape" } else { "skin" };
-    let model = if model == "slim" { "slim" } else { "default" };
-
-    let mut fields = vec![("type", kind.to_string()), ("model", model.to_string())];
-    let data;
-    if remove {
-        fields.push(("remove", "1".to_string()));
-        data = None;
-    } else {
-        data = Some(read_local_file(path, "皮肤图片")?);
-    }
-    let (content_type, body) = multipart_body(&fields, data.as_deref(), "upload.png", "image/png");
-    let req = client()
-        .post(format!("{base}/v1/account/skin"))
-        .bearer_auth(token)
-        .header(reqwest::header::CONTENT_TYPE, content_type)
-        .body(body);
-    authed_json(state, req, "上传外观").await
-}
-
 /// 卸下皮肤 / 披风（复位成默认）。走 `/v1/account/skin` 的 `remove=1`。
 pub async fn remove_texture(state: &AppState, kind: &str) -> Result<(), AppError> {
     let (base, token) = token_or_err(state, "复位外观")?;
@@ -639,12 +960,6 @@ pub async fn remove_texture(state: &AppState, kind: &str) -> Result<(), AppError
         .body(body);
     let _: serde_json::Value = authed_json(state, req, "复位外观").await?;
     Ok(())
-}
-
-/// 上传头像（`POST /v1/account/avatar`，字段只有 file）。
-pub async fn upload_avatar(state: &AppState, path: &str) -> Result<serde_json::Value, AppError> {
-    let data = read_local_file(path, "头像图片")?;
-    upload_avatar_bytes(state, &data).await
 }
 
 /// 上传头像（字节版）：前端压缩成 WebP 后直接传，避免原图几 MB 白占带宽。
@@ -689,18 +1004,6 @@ pub async fn textures(
     }
     let wrap: Wrap = authed_json(state, req, "读取素材库").await?;
     Ok(wrap.textures)
-}
-
-/// 上传素材到素材库。`public=true` 会公开（有积分奖励）。
-pub async fn upload_texture(
-    state: &AppState,
-    path: &str,
-    kind: &str,
-    name: &str,
-    public: bool,
-) -> Result<serde_json::Value, AppError> {
-    let data = read_local_file(path, "素材图片")?;
-    upload_texture_bytes(state, &data, kind, name, public).await
 }
 
 /// 上传素材（字节版）：皮肤/披风原图直传，前端不做缩放。与路径版等价，
@@ -789,16 +1092,35 @@ pub async fn own(state: &AppState, kind: &str, id: &str) -> Result<Vec<String>, 
 ///
 /// 读是直连下载，写走一次 multipart 上传 —— 服务端必须拿到文件本体，
 /// 这一步没有「只给 URL」的接口。
+/// 一张贴图的像素尺寸。应用完返回给前端，用来提示「这是高清素材」。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextureSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 只读 PNG 头里的宽高，不解码像素。
+fn png_size(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 24 || !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let width = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+    let height = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+    Some((width, height))
+}
+
 pub async fn apply_texture_url(
     state: &AppState,
     url: &str,
     kind: &str,
     model: &str,
-) -> Result<(), AppError> {
+) -> Result<TextureSize, AppError> {
     let (base, token) = token_or_err(state, "更换外观")?;
     let kind = if kind == "cape" { "cape" } else { "skin" };
     let model = if model == "slim" { "slim" } else { "default" };
     let data = fetch_bytes(url).await?;
+    // 顺手量一下尺寸：高清素材在原版客户端里会错位，前端可以据此提醒玩家
+    let (width, height) = png_size(&data).unwrap_or((0, 0));
     let fields = vec![("type", kind.to_string()), ("model", model.to_string())];
     let (content_type, body) = multipart_body(&fields, Some(data.as_slice()), "upload.png", "image/png");
     let req = client()
@@ -807,32 +1129,7 @@ pub async fn apply_texture_url(
         .header(reqwest::header::CONTENT_TYPE, content_type)
         .body(body);
     let _: serde_json::Value = authed_json(state, req, "更换外观").await?;
-    Ok(())
-}
-
-/// 把当前外观下载成 3D 预览需要的 base64（前端 SkinViewer3D 直接吃）。
-pub async fn skin_render(state: &AppState) -> Result<crate::skin::SkinRender, AppError> {
-    let app = appearance(state).await?;
-    let model = if app.model == "slim" {
-        crate::skin::SkinModel::Slim
-    } else {
-        crate::skin::SkinModel::Default
-    };
-    if app.skin_url.is_empty() {
-        return Ok(crate::skin::default_render(None, Some(model)));
-    }
-    let skin = fetch_base64(&app.skin_url).await?;
-    let cape = if app.cape_url.is_empty() {
-        None
-    } else {
-        Some(fetch_base64(&app.cape_url).await?)
-    };
-    Ok(crate::skin::SkinRender {
-        skin,
-        cape,
-        model,
-        source: crate::skin::SkinSource::Server,
-    })
+    Ok(TextureSize { width, height })
 }
 
 /// 取当前令牌与服务地址，未登录直接报错。
@@ -868,20 +1165,6 @@ async fn authed_json<T: serde::de::DeserializeOwned>(
         ));
     }
     parse_json(resp).await
-}
-
-/// 读本地图片。路径由系统文件选择框给出，这里只做大小兜底。
-fn read_local_file(path: &str, what: &str) -> Result<Vec<u8>, AppError> {
-    const LIMIT: u64 = 8 << 20;
-    let meta = std::fs::metadata(path)
-        .map_err(|err| AppError::io(&err, &format!("读取{what}")))?;
-    if meta.len() > LIMIT {
-        return Err(AppError::validation(
-            format!("{what}太大"),
-            "图片不要超过 8 MB",
-        ));
-    }
-    std::fs::read(path).map_err(|err| AppError::io(&err, &format!("读取{what}")))
 }
 
 /// 手工拼 multipart/form-data。只有文件字段与几个短文本字段，足够用。
@@ -934,12 +1217,6 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, AppError> {
         .await
         .map_err(|err| network_error("读取外观图片", err))?;
     Ok(bytes.to_vec())
-}
-
-/// 下载一张图并 base64 编码（给 3D 预览兜底用）。
-async fn fetch_base64(url: &str) -> Result<String, AppError> {
-    use base64::Engine as _;
-    Ok(base64::engine::general_purpose::STANDARD.encode(fetch_bytes(url).await?))
 }
 
 // ---------- 内部 ----------
@@ -1366,5 +1643,83 @@ mod tests {
             Some("api.example.com:11010".to_string())
         );
         assert_eq!(pick_bridge(None, Some("api.example.com:11010".into())), Some("api.example.com:11010".to_string()));
+    }
+
+    /// 任务中心响应必须按服务端的 camelCase 解析成功。
+    ///
+    /// 这条挡的是「字段改名后前端静默显示 0」—— serde 缺字段会直接报错，
+    /// 比界面上悄悄变成 0 更容易发现。
+    #[test]
+    fn points_tasks_parses_server_payload() {
+        let raw = r#"{
+            "points": 42, "totalEarned": 120, "checkinCount": 9, "streakDays": 3,
+            "alreadyCheckinToday": false,
+            "tasks": {
+                "checkin": {"done": false, "streak": 3, "cycle": 7,
+                            "basePoints": 5, "bonusPoints": 20, "progress": 3},
+                "publicTexture": {"count": 1, "max": 3, "pointsEach": 3},
+                "online": {"done": true, "points": 5},
+                "playtime": {"totalSec": 5400, "awardedSec": 5400,
+                             "pointsPerChunk": 3, "chunkSec": 1800, "gainedNow": 0}
+            },
+            "renameCards": 0, "renameCardCost": 60,
+            "history": [{"amount": 5, "type": "checkin", "note": "每日签到",
+                         "created_at": 1796000000000}]
+        }"#;
+        let data: PointsTasks = serde_json::from_str(raw).expect("字段必须与 xcld 对齐");
+        assert_eq!(data.points, 42);
+        assert_eq!(data.tasks.checkin.cycle, 7);
+        assert_eq!(data.tasks.playtime.chunk_sec, 1800);
+        assert_eq!(data.history[0].kind, "checkin");
+        assert_eq!(data.history[0].created_at, 1_796_000_000_000);
+    }
+
+    /// 重复签到只回 `{ok:false, already:true, points}`，缺的字段要能补默认值。
+    #[test]
+    fn checkin_tolerates_already_signed_payload() {
+        let raw = r#"{"ok": false, "already": true, "points": 42}"#;
+        let r: CheckinResult = serde_json::from_str(raw).unwrap();
+        assert!(!r.ok && r.already);
+        assert_eq!(r.gained, 0);
+        assert_eq!(r.points, 42);
+    }
+
+    /// 目录：`type` 是关键字，得用 rename 映射到 `kind`。
+    #[test]
+    fn catalog_item_maps_type_field() {
+        let raw = r#"{"items":[{"key":"rename_card","type":"tool","name":"改名卡",
+            "desc":"修改你的游戏名","cost":60,"icon":"item/name_tag"}]}"#;
+        let resp: CatalogResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(resp.items[0].kind, "tool");
+        assert_eq!(resp.items[0].cost, 60);
+        assert!(resp.items[0].payload.is_none());
+    }
+
+    /// 仓库：服务端是 snake_case，且 `used_at` 是秒、`created_at` 是毫秒。    #[test]
+    fn vault_item_parses_snake_fields() {
+        let raw = r#"{"items":[{"id":"a1","item":"diamond","item_type":"item",
+            "name":"钻石 ×5","desc":"5 颗钻石","icon":"item/diamond",
+            "payload":"{\"item\":\"diamond\",\"count\":5}","ref_id":"r1",
+            "ref_status":"done","server_id":"xinverse",
+            "used_at":1796000000,"created_at":1796000000000}]}"#;
+        let resp: VaultResponse = serde_json::from_str(raw).unwrap();
+        let it = &resp.items[0];
+        assert_eq!(it.item_type, "item");
+        assert_eq!(it.ref_status, "done");
+        assert_eq!(it.server_id, "xinverse");
+        assert_eq!(it.used_at, 1_796_000_000);
+        assert_eq!(it.created_at, 1_796_000_000_000);
+    }
+
+    /// 应用素材后要报尺寸给前端（高清提示），所以得从 PNG 头里读宽高。
+    #[test]
+    fn png_size_reads_ihdr() {
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.extend_from_slice(&[0, 0, 0, 13]); // IHDR 长度
+        data.extend_from_slice(b"IHDR");
+        data.extend_from_slice(&[0, 0, 0, 128, 0, 0, 0, 64]); // 128×64
+        assert_eq!(png_size(&data), Some((128, 64)));
+        assert_eq!(png_size(b"not a png at all, too short"), None);
+        assert_eq!(png_size(&data[..20]), None);
     }
 }

@@ -372,3 +372,39 @@ func (s *Store) DeliveryServers() ([]Server, error) {
 	}
 	return out, nil
 }
+
+// LeaderboardEntry 是排行榜的一行，只含公开字段（名字 + 数值），
+// 绝不带 uuid / IP / 坐标 / 背包——与官网时期的脱敏口径一致。
+type LeaderboardEntry struct {
+	Name  string
+	Value int64
+}
+
+// Leaderboard 某服某个榜单的 Top N。
+//
+// valueColumn 只能来自 API 层的白名单映射（playtime_seconds / player_kills /
+// walk_cm+sprint_cm），不接受任何用户输入，避免拼接注入。
+// 只取数值 > 0 的行：没数据的玩家不该占榜尾。
+func (s *Store) Leaderboard(serverID, valueColumn string, limit int) ([]LeaderboardEntry, error) {
+	rows, err := s.db.Query(
+		`SELECT name, `+valueColumn+` AS value
+		   FROM player_stats
+		  WHERE server_id = ? AND `+valueColumn+` > 0
+		  ORDER BY `+valueColumn+` DESC, last_seen DESC
+		  LIMIT ?`, serverID, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("查排行榜：%w", err)
+	}
+	defer rows.Close()
+
+	out := make([]LeaderboardEntry, 0, limit)
+	for rows.Next() {
+		var e LeaderboardEntry
+		if err := rows.Scan(&e.Name, &e.Value); err != nil {
+			return nil, fmt.Errorf("读排行榜行：%w", err)
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}

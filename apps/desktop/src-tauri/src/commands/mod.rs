@@ -69,28 +69,6 @@ pub struct AppInfo {
     pub site_home: &'static str,
 }
 
-/// 数据目录布局，供设置页展示与排错。
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PathsInfo {
-    pub root: String,
-    pub versions: String,
-    pub libraries: String,
-    pub assets: String,
-    pub config: String,
-    /// 缓存根（`%LOCALAPPDATA%\XCL\cache`，不进便携包）
-    pub cache: String,
-}
-
-/// 本机可用的 Java 列表。设置页展示 + 排错用。
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JavaInfo {
-    pub path: String,
-    pub version: String,
-    pub major: u32,
-}
-
 /// 一条待写入的缩略图：`data` 是 `data:image/png;base64,...`。
 #[derive(serde::Deserialize)]
 pub struct ThumbEntry {
@@ -112,23 +90,21 @@ pub fn app_info() -> AppInfo {
     }
 }
 
-#[tauri::command]
-pub fn app_paths(state: State<'_, Arc<AppState>>) -> Result<PathsInfo, AppError> {
-    let layout = &state.layout;
-    Ok(PathsInfo {
-        root: layout.root().display().to_string(),
-        versions: layout.versions_dir().display().to_string(),
-        libraries: layout.libraries_dir().display().to_string(),
-        assets: layout.assets_dir().display().to_string(),
-        config: layout.config_file().display().to_string(),
-        cache: layout.cache_root().display().to_string(),
-    })
-}
-
 /// 回显，用于确认命令调用链路正常。
 #[tauri::command]
 pub fn ping(message: String) -> String {
     format!("pong: {message}")
+}
+
+/// 前端首帧画好了：这时才让主窗口露面。
+///
+/// 窗口在 conf 里是 `visible:false`，启动阶段一直藏着 —— WebView 还没画过一帧时
+/// 就显示，会先露出一块纯色底（最大化启动时还要连带播一次动画），看起来就是
+/// 「黑窗口弹一下再全屏」。所以显示这一步交给界面自己发起，超时兜底见
+/// `window::arm_show`。
+#[tauri::command]
+pub fn app_ready(app: AppHandle) {
+    crate::window::show_now(&app);
 }
 
 mod settings;
@@ -144,6 +120,7 @@ mod connect_account;
 mod rooms;
 mod appearance;
 mod texture;
+mod home;
 
 pub use settings::*;
 pub use version::*;
@@ -158,3 +135,4 @@ pub use connect_account::*;
 pub use rooms::*;
 pub use appearance::*;
 pub use texture::*;
+pub use home::*;

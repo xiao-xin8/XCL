@@ -64,7 +64,7 @@ export type RoomPatchInput = {
   gameVersion?: string;
   loader?: string;
   maxPlayers?: number;
-  /** 换网络密钥：把已经拿到密钥的人请出去，房里所有人掉线 */
+  /** 换网络密钥：把已经拿到密钥的人请出去，房里所有人掉线。不传就是不换 */
   rotate?: boolean;
 };
 
@@ -112,11 +112,6 @@ export function roomJoinAndStart(no: string, password: string) {
 
 export function roomCover(no: string, bytes: Uint8Array) {
   return invoke<void>("room_cover", { no, bytes: Array.from(bytes) });
-}
-
-/** 6 位纯数字房号。输入框和粘贴都用它清洗。 */
-export function normalizeRoomNo(raw: string): string {
-  return raw.replace(/\D/g, "").slice(0, 6);
 }
 
 /** 大厅里显示的版本信息，缺项直接不显示（不写「未知」）。 */

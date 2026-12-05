@@ -17,9 +17,10 @@ import LightModeIcon from "@mui/icons-material/LightMode";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import TitleBarTitle from "./TitleBarTitle";
 
-export type NavKey = "launch" | "account" | "download" | "connect" | "setting";
+export type NavKey = "home" | "launch" | "account" | "download" | "connect" | "setting";
 
 export const NAV: { key: NavKey; label: string }[] = [
+  { key: "home", label: "首页" },
   { key: "launch", label: "启动" },
   { key: "account", label: "账号" },
   { key: "download", label: "下载" },

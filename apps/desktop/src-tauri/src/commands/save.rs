@@ -268,24 +268,6 @@ pub fn save_map_player_pos(
     state.map_player_pos(&version_id, &folder_name)
 }
 
-/// 解析一个 `.litematic` 蓝图文件，返回方块列表供地图预览。
-#[tauri::command]
-pub async fn blueprint_load(
-    state: State<'_, Arc<AppState>>,
-    path: String,
-) -> Result<xcl_service::blueprint::Blueprint, AppError> {
-    let state = Arc::clone(state.inner());
-    tauri::async_runtime::spawn_blocking(move || state.load_blueprint(&path))
-        .await
-        .map_err(|err| {
-            AppError::new(
-                xcl_core::ErrorCode::Unknown,
-                "解析蓝图失败",
-                err.to_string(),
-            )
-        })?
-}
-
 /// 弹系统文件选择器选 `.litematic` 蓝图，选完直接解析。取消返回 `None`。
 #[tauri::command]
 pub async fn blueprint_pick(
@@ -410,6 +392,22 @@ pub async fn save_block_catalog(
             AppError::new(xcl_core::ErrorCode::Unknown, "读取方块清单失败", err.to_string())
         })?;
     Ok(list)
+}
+
+/// 一批物品的中文名，给背包槽位的悬浮提示用。
+///
+/// 和方块清单同源（本地客户端的中文语言表），取不到就回退注册名。
+#[tauri::command]
+pub async fn item_labels(
+    state: State<'_, Arc<AppState>>,
+    types: Vec<String>,
+) -> Result<std::collections::HashMap<String, String>, AppError> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || state.item_labels(&types))
+        .await
+        .map_err(|err| {
+            AppError::new(xcl_core::ErrorCode::Unknown, "读取物品名失败", err.to_string())
+        })
 }
 
 /// 按世界坐标矩形范围批量填充 / 铲除方块（`block` 传 `minecraft:air` 就是铲除）。

@@ -94,6 +94,17 @@ async function bootstrap(): Promise<void> {
       <App bootstrap={config} />
     </React.StrictMode>,
   );
+
+  // 首帧画完再让主窗口露面。
+  //
+  // 窗口在 tauri.conf.json 里是 `visible: false`：配置读取、背景图解码都要时间，
+  // 提前显示会先看到一块没有内容的底色，最大化启动时还要连带播一次动画。
+  // 两帧 rAF 是「这一帧确实画过」的最小判据；Rust 侧还有超时兜底，这里挂了也能出来。
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      void invoke("app_ready").catch(() => undefined);
+    });
+  });
 }
 
 // 先关掉浏览器的默认交互，再渲染 —— 顺序反了第一帧右键就能弹出来

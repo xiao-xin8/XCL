@@ -34,10 +34,15 @@ func TestValidateSizes(t *testing.T) {
 		{"旧版皮肤 64x32", Skin, 64, 32, true},
 		{"现代皮肤 64x64", Skin, 64, 64, true},
 		{"高清 128x128", Skin, 128, 128, true},
+		{"高清 512x512", Skin, 512, 512, true},
 		{"非整数倍 100x100", Skin, 100, 100, false},
 		{"比例不对 128x64", Skin, 128, 64, false},
+		{"过大 1088x1088", Skin, 1088, 1088, false},
 		{"披风 64x32", Cape, 64, 32, true},
+		{"高清披风 512x256", Cape, 512, 256, true},
+		{"高清披风 2560x1280", Cape, 2560, 1280, true},
 		{"披风给了方形", Cape, 64, 64, false},
+		{"超宽披风 4160x2080", Cape, 4160, 2080, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

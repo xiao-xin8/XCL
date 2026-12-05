@@ -51,6 +51,9 @@ type InventoryItem struct {
 	ServerID  string
 	UsedAt    int64
 	CreatedAt int64
+	// RefStatus 是发货指令的状态：pending / issued / done / failed。
+	// 没有关联指令（改名卡、迁移前的老物品）时为空串。
+	RefStatus string
 }
 
 // Points 读账户；没有记录时返回零值而不是错误。
@@ -284,11 +287,18 @@ func (s *Store) CountUnusedItems(userID int64, item string) (int, error) {
 }
 
 // Items 背包里的全部东西（新到旧）。
+//
+// 顺手把发货指令的状态带出来：`ref_id` 指向 `bridge_commands.id`，
+// 状态就是玩家最关心的「到货了没有」。改名卡没有指令，`ref_id` 为空串，
+// LEFT JOIN 拿不到行、状态留空。
 func (s *Store) Items(userID int64) ([]InventoryItem, error) {
 	rows, err := s.db.Query(
-		`SELECT id, item, item_type, COALESCE(payload, ''), COALESCE(ref_id, ''),
-		        COALESCE(server_id, ''), used_at, created_at
-		   FROM inventory WHERE user_id = ? ORDER BY created_at DESC`, userID)
+		`SELECT i.id, i.item, i.item_type, COALESCE(i.payload, ''), COALESCE(i.ref_id, ''),
+		        COALESCE(i.server_id, ''), i.used_at, i.created_at, COALESCE(c.status, '')
+		   FROM inventory i
+		   LEFT JOIN bridge_commands c ON c.id = i.ref_id
+		  WHERE i.user_id = ?
+		  ORDER BY i.created_at DESC`, userID)
 	if err != nil {
 		return nil, fmt.Errorf("查背包：%w", err)
 	}
@@ -297,7 +307,7 @@ func (s *Store) Items(userID int64) ([]InventoryItem, error) {
 	for rows.Next() {
 		var it InventoryItem
 		if err := rows.Scan(&it.ID, &it.Item, &it.ItemType, &it.Payload, &it.RefID,
-			&it.ServerID, &it.UsedAt, &it.CreatedAt); err != nil {
+			&it.ServerID, &it.UsedAt, &it.CreatedAt, &it.RefStatus); err != nil {
 			return nil, fmt.Errorf("读背包：%w", err)
 		}
 		out = append(out, it)

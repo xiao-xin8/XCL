@@ -216,6 +216,7 @@ func (s *Server) handleVault(w http.ResponseWriter, r *http.Request) {
 			"name": cat.Name, "desc": cat.Desc, "icon": cat.Icon,
 			"payload":    it.Payload,
 			"ref_id":     it.RefID,
+			"ref_status": it.RefStatus,
 			"server_id":  it.ServerID,
 			"used_at":    it.UsedAt,
 			"created_at": it.CreatedAt * 1000,

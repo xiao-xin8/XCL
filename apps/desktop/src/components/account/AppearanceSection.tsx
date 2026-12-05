@@ -22,6 +22,8 @@ import BrokenImageOutlined from "@mui/icons-material/BrokenImageOutlined";
 import type { AccountAppearance, AccountTexture, AppError } from "../../lib/types";
 import { toAppError } from "../../lib/types";
 import { loadPresets, presetUrl } from "../../lib/presets";
+import { invalidate } from "../../lib/api";
+import UploadTextureDialog from "./UploadTextureDialog";
 import steveUrl from "/skins/steve.png";
 import PillTabs from "../PillTabs";
 import SkinViewer3D from "../SkinViewer3D";
@@ -90,7 +92,6 @@ export default function AppearanceSection(props: {
   const [listError, setListError] = useState<AppError | null>(null);
   const [presetError, setPresetError] = useState(false);
   const [busy, setBusy] = useState(false);
-  const fileRef = useRef<HTMLInputElement>(null);
   const mineRef = useRef<HTMLDivElement>(null);
   const storeRef = useRef<HTMLDivElement>(null);
 
@@ -189,6 +190,8 @@ export default function AppearanceSection(props: {
   // 用 ResizeObserver 量工具条本身，而不是窗口：窗口大小不等于这块地方大小。
   const barRef = useRef<HTMLDivElement>(null);
   const [wideBar, setWideBar] = useState(false);
+  /** 上传走弹窗：先选文件、看预览，再决定是否公开。 */
+  const [uploadOpen, setUploadOpen] = useState(false);
   useEffect(() => {
     const el = barRef.current;
     if (!el) return;
@@ -246,19 +249,30 @@ export default function AppearanceSection(props: {
 
   const apply = useCallback(async () => {
     if (!activeSelected || busy) return;
+    const label = kind === "cape" ? "披风" : "皮肤";
     setBusy(true);
     try {
       if (activeSelected.texId) {
         await invoke("connect_account_equip_texture", { id: activeSelected.texId, model });
+        toast(`已换上${label}`, "success");
       } else {
-        // 站点静态素材：没有素材 id，按 URL 设置
-        await invoke("connect_account_apply_texture_url", {
-          url: activeSelected.url,
-          kind,
-          model,
-        });
+        // 站点静态素材：没有素材 id，按 URL 设置；返回尺寸，用来判断是不是高清素材
+        const size = await invoke<{ width: number; height: number }>(
+          "connect_account_apply_texture_url",
+          { url: activeSelected.url, kind, model },
+        );
+        // 皮肤原版只认 64×64（旧版 64×32）、披风只认 64×32；更大的要靠客户端 Mod
+        const hd = size.width > 64 || size.height > (kind === "skin" ? 64 : 32);
+        if (hd) {
+          // 不拦，只提醒：装没装 OptiFine / HD 皮肤 Mod 决定它在游戏里是否正确
+          toast(
+            `已换上${label}：${size.width}×${size.height} 属高清素材，原版客户端会显示错位，需要 OptiFine 或 HD 皮肤 Mod`,
+            "info",
+          );
+        } else {
+          toast(`已换上${label}`, "success");
+        }
       }
-      toast(kind === "cape" ? "已换上披风" : "已换上皮肤", "success");
       if (kind === "skin") setSelectedSkin(null);
       else setSelectedCape(null);
       // 让父组件重新拉 appearance + profile，预览跟着刷新
@@ -271,22 +285,30 @@ export default function AppearanceSection(props: {
   }, [activeSelected, busy, model, kind, toast, onChanged]);
 
   /** 皮肤/披风不做压缩：原图直传（像素图一缩就糊、尺寸也不对）。 */
-  const uploadFile = useCallback(
-    async (file: File) => {
+  const uploadTexture = useCallback(
+    async (file: File, name: string, isPublic: boolean): Promise<boolean> => {
       setBusy(true);
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());
         await invoke("connect_account_upload_texture_bytes", {
           kind,
-          name: file.name.replace(/\.[^.]+$/, "").slice(0, 40),
-          public: false,
+          // 不填名字就用文件名（弹窗里已经预填），再兜一层
+          name: (name || file.name.replace(/\.[^.]+$/, "")).slice(0, 40),
+          public: isPublic,
           bytes: Array.from(bytes),
         });
-        toast("已上传", "success");
+        // 公开素材会发积分：余额和任务进度在别的分区显示，这里顺手失效
+        if (isPublic) {
+          invalidate("connect_account_points_tasks");
+          invalidate("connect_account_points_overview");
+        }
+        toast(isPublic ? "已上传并公开到商店" : "已上传", "success");
         setView("mine");
         await reload();
+        return true;
       } catch (err) {
         toast(toAppError(err, "上传失败").message, "error");
+        return false;
       } finally {
         setBusy(false);
       }
@@ -499,24 +521,12 @@ export default function AppearanceSection(props: {
                     <StorefrontOutlined fontSize="small" />
                   </IconButton>
                 </Tooltip>
-                <input
-                  ref={fileRef}
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp"
-                  hidden
-                  onChange={(event) => {
-                    const file = event.target.files?.[0];
-                    // 清空 value，才能连续选同一个文件
-                    event.target.value = "";
-                    if (file) void uploadFile(file);
-                  }}
-                />
                 <BarButton
                   wide={wideBar}
                   icon={<UploadOutlined sx={{ fontSize: 18 }} />}
                   label="上传"
                   disabled={busy}
-                  onClick={() => fileRef.current?.click()}
+                  onClick={() => setUploadOpen(true)}
                 />
                 <BarButton
                   wide={wideBar}
@@ -597,6 +607,17 @@ export default function AppearanceSection(props: {
           </Box>
         )}
       </Paper>
+
+      <UploadTextureDialog
+        open={uploadOpen}
+        kind={kind}
+        model={model}
+        skinUrl={currentSkinSrc ?? steveUrl}
+        capeUrl={currentCapeSrc ?? null}
+        busy={busy}
+        onClose={() => setUploadOpen(false)}
+        onSubmit={uploadTexture}
+      />
     </Stack>
   );
 }

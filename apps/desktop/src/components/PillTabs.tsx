@@ -35,6 +35,9 @@ export default function PillTabs<T extends string>(props: {
         backdropFilter: (t) => t.palette.surface.filter,
         display: "flex",
         alignItems: "center",
+        // 胶囊条自己裁掉超出的部分：Tab 等分时内容偶尔会比盒子宽一两个像素，
+        // 不裁的话会在圆角外面露出一条边。这里也不该出现滚动条。
+        overflow: "hidden",
       }}
     >
       <Tabs

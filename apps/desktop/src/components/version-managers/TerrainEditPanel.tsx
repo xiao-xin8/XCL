@@ -18,6 +18,7 @@ import {
   loadCustomBlocks,
   saveCustomBlocks,
 } from "../../lib/blocks";
+import { itemLabelOf } from "../../lib/itemNames";
 import PillTabs from "../PillTabs";
 import HoldButton from "../HoldButton";
 import { useToast } from "../Toast";
@@ -94,7 +95,8 @@ export default function TerrainEditPanel(props: {
     loadCatalog().then((list) => {
       if (!alive) return;
       const map: Record<string, string> = {};
-      for (const entry of list) map[entry.name] = entry.label;
+      // 名表以本地为准（和物品栏同一份），后端那条只当兜底
+      for (const entry of list) map[entry.name] = itemLabelOf(entry.name, entry.label);
       setLabels(map);
     });
     return () => {

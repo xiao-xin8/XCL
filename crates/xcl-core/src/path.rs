@@ -106,6 +106,17 @@ impl PathLayout {
         self.root.join("favorites.toml")
     }
 
+    /// 首页（可编辑的小组件画布）。
+    ///
+    /// 用 JSON 而不是 TOML：里面是「组件数组 + 每个组件自己的 options」，
+    /// options 的结构由前端定义、后端不认识，JSON 表达这种任意嵌套最直接；
+    /// 而且这份文件以后要能整体导出 / 导入，JSON 更通用。
+    ///
+    /// 不塞进 `config.toml`：那是偏好设置，会被「恢复默认设置」连带清掉。
+    pub fn home_file(&self) -> PathBuf {
+        self.root.join("home.json")
+    }
+
     // ---- 版本（共享） ----
 
     pub fn versions_dir(&self) -> PathBuf {

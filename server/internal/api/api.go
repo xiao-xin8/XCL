@@ -278,6 +278,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/account/capes/own", s.handleOwn("cape"))
 	// 账号维度的游戏服统计（官网角色页与启动器账号页共用，Bearer 鉴权）
 	mux.HandleFunc("GET /v1/account/server-stats", s.handleAccountServerStats)
+	// 服务器排行榜（公开，脱敏：只给名字与数值）——官网服务器详情页的榜单走这里
+	mux.HandleFunc("GET /v1/servers/{serverId}/leaderboard", s.handleLeaderboard)
 	// 后台：素材管理（读的是 xcld 的 textures，不再读 D1）
 	mux.HandleFunc("GET /v1/admin/textures", s.handleAdminTextures)
 	mux.HandleFunc("POST /v1/admin/textures/delete", s.handleAdminDeleteTexture)
@@ -655,8 +657,35 @@ func (s *Server) current(w http.ResponseWriter, r *http.Request) (store.Session,
 	return store.Session{ID: sessionID, UserID: user.ID}, user, true
 }
 
-// ---------- 人机验证 ----------
+// optionalUser 是 current 的「游客版」：没有令牌、令牌失效、被封号，一律当游客，
+// 不写 401。只给公开数据（房间大厅）用 —— 写操作必须走 current。
+//
+// 返回零值 user 时 `user.ID == 0`，`viewOfRoom` 据此把 mine 判成 false。
+func (s *Server) optionalUser(r *http.Request) store.User {
+	raw, err := bearer(r)
+	if err != nil {
+		return store.User{}
+	}
+	tok, err := auth.ParseToken(s.cfg.SignKey.Public().(ed25519.PublicKey), raw, time.Now())
+	if err != nil {
+		return store.User{}
+	}
 
+	sessionID := auth.SessionHex(tok.SessionID)
+	state, err := s.db.CheckSession(sessionID, time.Now())
+	if err != nil || state.Revoked || state.Expired || state.Banned {
+		return store.User{}
+	}
+
+	user, err := s.db.UserByID(tok.UserID)
+	if err != nil {
+		return store.User{}
+	}
+	s.db.TouchSession(sessionID, time.Now())
+	return user
+}
+
+// ---------- 人机验证 ----------
 func (s *Server) handleCaptcha(w http.ResponseWriter, _ *http.Request) {
 	if s.turnstile.Enabled() {
 		s.writeJSON(w, http.StatusOK, map[string]any{

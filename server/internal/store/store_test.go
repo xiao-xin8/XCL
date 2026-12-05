@@ -89,8 +89,8 @@ func TestSessionLifecycle(t *testing.T) {
 	// 过期
 	if err := s.CreateSession(Session{
 		ID: "sess-old", UserID: user.ID,
-		CreatedAt: now.Add(-2 * time.Hour).Unix(),
-		ExpiresAt: now.Add(-time.Hour).Unix(),
+		CreatedAt:  now.Add(-2 * time.Hour).Unix(),
+		ExpiresAt:  now.Add(-time.Hour).Unix(),
 		LastSeenAt: now.Add(-2 * time.Hour).Unix(),
 	}, "h"); err != nil {
 		t.Fatalf("写过期会话：%v", err)
@@ -232,5 +232,51 @@ func TestDataSurvivesReopen(t *testing.T) {
 	defer again.Close()
 	if _, _, err := again.UserByName("persisted"); err != nil {
 		t.Fatalf("重启后账号丢了：%v", err)
+	}
+}
+
+// 背包里的发货状态来自 bridge_commands：没有指令时为空，下单后 pending，回执后 done。
+// 这条挡的是「vault 只查 inventory、状态永远是空」的回归。
+func TestVaultItemCarriesCommandStatus(t *testing.T) {
+	s := openTemp(t)
+	now := time.Unix(1_800_000_000, 0)
+
+	user, err := s.CreateUser("vaultuser", "hash", now)
+	if err != nil {
+		t.Fatalf("建账号：%v", err)
+	}
+	if err := s.AddPoints(user.ID, 100, "admin_grant", "测试", "", now); err != nil {
+		t.Fatalf("加积分：%v", err)
+	}
+	if ok, err := s.Redeem(user.ID, 10, "item-1", "diamond", "item",
+		`{"item":"diamond","count":5}`, "redeem", "兑换钻石", now); err != nil || !ok {
+		t.Fatalf("兑换：ok=%v err=%v", ok, err)
+	}
+
+	items, err := s.Items(user.ID)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("查背包：%v / %d 件", err, len(items))
+	}
+	if items[0].RefStatus != "" {
+		t.Fatalf("还没发货，状态该是空串，实际 %q", items[0].RefStatus)
+	}
+
+	server := "test"
+	ref, err := s.EnqueueCommand(&server, user.UUID, "grant_item", nil, now)
+	if err != nil {
+		t.Fatalf("入队：%v", err)
+	}
+	if _, err := s.MarkItemUsed("item-1", ref, server, now); err != nil {
+		t.Fatalf("标记已用：%v", err)
+	}
+	if items, _ = s.Items(user.ID); items[0].RefStatus != "pending" {
+		t.Fatalf("下单后该是 pending，实际 %q", items[0].RefStatus)
+	}
+
+	if err := s.AckCommand(ref, true, 5, now); err != nil {
+		t.Fatalf("回执：%v", err)
+	}
+	if items, _ = s.Items(user.ID); items[0].RefStatus != "done" {
+		t.Fatalf("回执后该是 done，实际 %q", items[0].RefStatus)
 	}
 }

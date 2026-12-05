@@ -647,6 +647,10 @@ impl Config {
         if self.ui.start_page == StartPage::Instance {
             self.ui.start_page = StartPage::Launch;
         }
+        // 首页功能关掉时，起始页不能钉在一个不存在的页面上
+        if !self.ui.home_enabled && self.ui.start_page == StartPage::Home {
+            self.ui.start_page = StartPage::Last;
+        }
         // 透明度不设下限（要全透也随他）；模糊超过 20px 没有意义
         self.ui.surface_opacity = self.ui.surface_opacity.min(100);
         self.ui.surface_blur = self.ui.surface_blur.min(20);
@@ -714,6 +718,12 @@ pub struct UiConfig {
     ///
     /// 和联机页签一样：关掉只是不显示，XCL 登录态与账号数据都不动。
     pub show_account_tab: bool,
+    /// 是否启用「首页」（可编辑的小组件画布）。
+    ///
+    /// 关掉之后顶部不出现首页页签、起始页里的「首页」选项也收起，停在首页时
+    /// 退回启动页。布局数据 `<root>/home.json` 不删，重新打开还在。
+    /// 默认关：这是选择性功能，老用户升级上来不该被换一个落地页。
+    pub home_enabled: bool,
     /// 首页最后选中的版本 id（空串 = 还没选过）。
     ///
     /// 只解决「切回首页还停在上次那个」，不是启动记录 —— 别拿它当
@@ -748,6 +758,8 @@ pub enum StartPage {
     /// 记住上次停在哪（默认）
     #[default]
     Last,
+    /// 首页（可编辑小组件画布）。只在 `ui.home_enabled` 打开时可用。
+    Home,
     Launch,
     Download,
     /// 已废弃：实例页删掉了。留着这个变体只为读得懂旧 `config.toml`，
@@ -815,6 +827,7 @@ impl Default for UiConfig {
             window_height: 760,
             show_connect_tab: true,
             show_account_tab: true,
+            home_enabled: false,
             // 空串 = 还没选过，首页回退到列表第一个
             selected_version: String::new(),
         }

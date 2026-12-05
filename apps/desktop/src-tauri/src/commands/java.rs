@@ -2,23 +2,6 @@
 
 use super::*;
 
-#[tauri::command]
-pub async fn java_list(
-    state: State<'_, Arc<AppState>>,
-) -> Result<Vec<JavaInfo>, AppError> {
-    // 系统里的 + 我们下载到 data/java/ 的，都要列出来
-    let roots = state.java_runtime_roots();
-    Ok(xcl_launch::detect_all_with(&roots)
-        .await
-        .into_iter()
-        .map(|java| JavaInfo {
-            path: java.path.display().to_string(),
-            version: java.version,
-            major: java.major,
-        })
-        .collect())
-}
-
 /// 本机探测到的所有 Java（含 `data/java/` 下我们自己下的）。
 ///
 /// 与 `java_list` 的区别：这里带 `managed` 标记，前端能区分

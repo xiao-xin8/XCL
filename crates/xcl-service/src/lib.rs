@@ -36,6 +36,7 @@ pub mod edit;
 pub mod entities;
 pub mod favorites;
 pub mod folders;
+pub mod home;
 pub mod install;
 pub mod isolation;
 pub mod java_runtime;
@@ -121,6 +122,11 @@ pub struct AppState {
     /// 只在本机，不做账号同步。读多写少（每次搜索都会查一遍「收没收藏」），
     /// 所以整份放内存，写盘只在增删时发生。
     pub(crate) favorites: RwLock<favorites::FavoriteStore>,
+    /// 首页（可编辑的小组件画布）。
+    ///
+    /// 整份常驻内存：拖拽时一次改动会牵动多个组件的位置，每次都读盘会把
+    /// 手感拖没；写盘交给前端的防抖 + `home_save`。
+    pub(crate) home: RwLock<home::HomeLayout>,
     /// 串行化 authlib-injector 的下载/落盘：登录后的后台预取和启动前的
     /// 保证可能同时发生，两个任务不能同时写同一个临时文件。
     authlib_jar_lock: tokio::sync::Mutex<()>,
@@ -156,6 +162,7 @@ impl AppState {
         // 补一个 invisible 的账号只会让「为什么没添加却能玩」变成灵异问题
         let accounts = auth::load(&layout)?;
         let favorites = favorites::FavoriteStore::load(&layout);
+        let home = home::HomeLayout::load(&layout);
         let http = HttpClient::new(policy_from(
             &config.mirror.provider,
             config.mirror.version_strategy,
@@ -185,6 +192,7 @@ impl AppState {
             launches: launch::LaunchSessions::default(),
             accounts: RwLock::new(accounts),
             favorites: RwLock::new(favorites),
+            home: RwLock::new(home),
             authlib_jar_lock: tokio::sync::Mutex::new(()),
             msa_login: Mutex::new(None),
             msa_refresh_lock: tokio::sync::Mutex::new(()),
@@ -213,6 +221,7 @@ impl AppState {
                 // 降级路径：账号表与收藏都用默认值（不落盘，此时磁盘可能都不可用）
                 let accounts = AccountStore::default();
                 let favorites = favorites::FavoriteStore::default();
+                let home = home::HomeLayout::default();
                 let update = update::UpdateState::new(&config.update);
                 Self {
                     layout,
@@ -224,6 +233,7 @@ impl AppState {
                     launches: launch::LaunchSessions::default(),
                     accounts: RwLock::new(accounts),
                     favorites: RwLock::new(favorites),
+                    home: RwLock::new(home),
                     authlib_jar_lock: tokio::sync::Mutex::new(()),
                     msa_login: Mutex::new(None),
                     msa_refresh_lock: tokio::sync::Mutex::new(()),

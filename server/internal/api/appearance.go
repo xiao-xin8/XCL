@@ -102,7 +102,7 @@ func (s *Server) saveTexture(w http.ResponseWriter, r *http.Request, userID int6
 	if _, _, err := texture.Validate(textureKind, data); err != nil {
 		msg := "图片需为 PNG，且尺寸符合皮肤规范"
 		if errors.Is(err, texture.ErrBadSize) {
-			msg = "尺寸不对：皮肤要 64×64（或 128/192/256 正方形）或 64×32，披风要 64×32 的等比倍数"
+			msg = "尺寸不对：皮肤要 64 的整数倍正方形（64~1024，或旧版 64×32），披风要 64×32 的等比倍数（最宽 4096）"
 		}
 		s.writeError(w, http.StatusBadRequest, "bad_texture", msg)
 		return

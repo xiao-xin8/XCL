@@ -12,12 +12,11 @@ import Loading from "./Loading";
 import { useRegisterNestedPage } from "../lib/nestedNav";
 import PageTransition from "../motion/PageTransition";
 import { playEnter } from "../motion/pageMotion";
-import LoginCard from "./LoginCard";
 import { LobbyPanel, invalidateRoomCache } from "./connect/LobbyPanel";
 import { setRoomCollapsed, setRoomPageVisible, useRoomCollapsed } from "../lib/connectStore";
 import { RoomFormPage } from "./connect/RoomFormPage";
 import { RoomOverviewPage } from "./connect/RoomOverviewPage";
-import { ModuleCard } from "./connect/ModuleCard";
+import { ModuleDialog } from "./connect/ModuleDialog";
 import { RoomPage } from "./connect/RoomPage";
 import { MODULE_TASK_PREFIX, sessionActive } from "./connect/types";
 import type {
@@ -98,6 +97,10 @@ export default function ConnectPage() {
   const [account, setAccount] = useState<ConnectAccount | null>(null);
   const [accountLoaded, setAccountLoaded] = useState(false);
   const [authMode, setAuthMode] = useState<ConnectAuthMode | null>(null);
+  /** 联机组件弹窗：创建 / 加入被组件拦住时打开，装好自动关 */
+  const [moduleOpen, setModuleOpen] = useState(false);
+  /** 弹窗是在「创建房间」时被拦下来的：装完直接进创建页，不用再点一次 */
+  const [moduleForCreate, setModuleForCreate] = useState(false);
 
   useEffect(() => {
     void invoke<ConnectAccount>("connect_account_state")
@@ -186,17 +189,9 @@ export default function ConnectPage() {
     return () => window.clearInterval(timer);
   }, [taskFinished, status?.ready, status?.installing, refresh]);
 
-  // 四档布局：转圈 / 登录 / 只有下载入口 / 有内容。
+  // 大厅永远摆出来：没登录、没装组件都能看房间，只是创建 / 加入要过这两道门。
   // 内容晚到时必须自己补一次入场（懒加载把 chunk 拉下来时，外层入场早播完了）。
-  const layout = !accountLoaded
-    ? "loading"
-    : !account?.signedIn
-      ? "login"
-      : !status
-        ? "loading"
-        : status.ready
-          ? "ready"
-          : "missing";
+  const layout = !sessionLoaded || !accountLoaded || !status ? "loading" : "ready";
   useLayoutEffect(() => {
     if (layout === "loading" || shownLayout.current === layout) return;
     shownLayout.current = layout;
@@ -305,6 +300,38 @@ export default function ConnectPage() {
     }
   }, []);
 
+  /**
+   * 创建 / 加入的两道门槛：先登录，再装组件。
+   *
+   * 返回 false 表示这次动作已经被拦住，并且已经弹出了对应入口 ——
+   * 大厅本身不受影响，房间列表照常能看。
+   */
+  const requireReady = useCallback(
+    (forCreate: boolean): boolean => {
+      if (!account?.signedIn) {
+        setAuthMode("login");
+        return false;
+      }
+      if (!status?.ready) {
+        setModuleForCreate(forCreate);
+        setModuleOpen(true);
+        return false;
+      }
+      return true;
+    },
+    [account?.signedIn, status?.ready],
+  );
+
+  // 组件装好就关弹窗；当初是点「创建房间」被拦下来的，直接进创建页
+  useEffect(() => {
+    if (!moduleOpen || !status?.ready) return;
+    setModuleOpen(false);
+    if (moduleForCreate) {
+      setModuleForCreate(false);
+      setView("create");
+    }
+  }, [moduleForCreate, moduleOpen, status?.ready]);
+
   /** 建房成功后立刻开房：扫端口 → 起 easytier → 上报会话。 */
   const handleCreated = useCallback(async (room: RoomSummary, password: string) => {
     rememberedPassword = password;
@@ -411,73 +438,12 @@ export default function ConnectPage() {
     );
   }
 
-  if (!account?.signedIn) {
-    return (
-      <Box
-        ref={rootRef}
-        sx={{
-          flex: 1,
-          minHeight: 0,
-          minWidth: 0,
-          overflowY: "auto",
-          scrollbarGutter: "stable",
-          p: 2,
-          display: "flex",
-          flexDirection: "column",
-          gap: 1.5,
-          "& > *": { flexShrink: 0 },
-        }}
-      >
-        <LoginCard
-          onLogin={() => setAuthMode("login")}
-          onRegister={() => setAuthMode("register")}
-        />
-        <ConnectLoginDialog
-          open={authMode !== null}
-          initialMode={authMode ?? "login"}
-          onClose={() => setAuthMode(null)}
-          onSignedIn={(state) => {
-            setAccount(state);
-            setAuthMode(null);
-          }}
-        />
-      </Box>
-    );
-  }
-
   if (!status) {
     return <ErrorState variant="page" error={error ?? undefined} onRetry={refresh} />;
   }
 
-  // 组件没就绪：整页只有下载卡
-  if (!status.ready) {
-    return (
-      <Box
-        ref={rootRef}
-        sx={{
-          flex: 1,
-          minHeight: 0,
-          minWidth: 0,
-          overflowY: "auto",
-          scrollbarGutter: "stable",
-          p: 2,
-          display: "flex",
-          flexDirection: "column",
-          gap: 1.5,
-          "& > *": { flexShrink: 0 },
-        }}
-      >
-        <ModuleCard
-          status={status}
-          task={task}
-          busy={starting}
-          error={error}
-          onInstall={startInstall}
-          onRetry={refresh}
-        />
-      </Box>
-    );
-  }
+  const signedIn = Boolean(account?.signedIn);
+  const canPlay = signedIn && Boolean(status.ready);
 
   const current = inRoom && !roomHidden ? (inSettings ? "settings" : "room") : view;
 
@@ -499,10 +465,15 @@ export default function ConnectPage() {
             // 大厅自己管滚动：工具栏固定，只有房间列在滚。
             // 套进外层滚动容器会出现「嵌套滚动」，列表高度还会被压没。
             <LobbyPanel
-              onCreate={() => setView("create")}
+              onCreate={() => {
+                // 没登录 / 没组件都不挡看房间，只挡创建
+                if (requireReady(true)) setView("create");
+              }}
               onOpen={(room) => handleOpenRoom(room)}
               // 只有本地真的有会话才算「已开房」；云端 online 崩溃后会停在旧值
               localRoomNo={running ? (session?.roomNo ?? roomNo) : null}
+              signedIn={signedIn}
+              onNeedLogin={() => setAuthMode("login")}
             />
           ) : key === "room" && session ? (
             // 房间页自己管滚动：左右两列各滚各的，外面不能再套一层滚动容器
@@ -561,6 +532,13 @@ export default function ConnectPage() {
                   openHere={Boolean(running && roomNo === overviewRoom.no)}
                   busy={overviewBusy}
                   error={overviewError}
+                  canPlay={canPlay}
+                  needLogin={!signedIn}
+                  onNeedLogin={() => setAuthMode("login")}
+                  onNeedModule={() => {
+                    setModuleForCreate(false);
+                    setModuleOpen(true);
+                  }}
                   onJoin={(password) => void handleOverviewJoin(password)}
                   onOpen={() => void handleOverviewOpen()}
                   onDelete={() => void handleOverviewDelete()}
@@ -573,6 +551,27 @@ export default function ConnectPage() {
             </Box>
           )
         }
+      />
+
+      {/* 两个门槛都做成弹窗：大厅永远在下面，不用整页替换 */}
+      <ConnectLoginDialog
+        open={authMode !== null}
+        initialMode={authMode ?? "login"}
+        onClose={() => setAuthMode(null)}
+        onSignedIn={(state) => {
+          setAccount(state);
+          setAuthMode(null);
+        }}
+      />
+      <ModuleDialog
+        open={moduleOpen}
+        status={status}
+        task={task}
+        busy={starting}
+        error={error}
+        onInstall={startInstall}
+        onRetry={refresh}
+        onClose={() => setModuleOpen(false)}
       />
     </Box>
   );

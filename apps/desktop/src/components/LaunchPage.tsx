@@ -152,16 +152,16 @@ function FolderEntryButton(props: {
   }, []);
 
   return (
-    <Button
-      ref={btnRef}
-      size="small"
-      variant="outlined"
-      disabled={disabled}
-      onClick={onClick}
-      startIcon={iconOnly ? undefined : <Icon sx={{ fontSize: 16 }} />}
-      // 只剩图标时用原生提示兜住「这是啥」
-      aria-label={iconOnly ? entry.label : undefined}
-      title={iconOnly ? entry.label : undefined}
+    <Tooltip title={iconOnly ? entry.label : ""} arrow placement="top">
+      <Button
+        ref={btnRef}
+        size="small"
+        variant="outlined"
+        disabled={disabled}
+        onClick={onClick}
+        startIcon={iconOnly ? undefined : <Icon sx={{ fontSize: 16 }} />}
+        // 只剩图标时保留无障碍名字；视觉提示交给上面的 Tooltip
+        aria-label={iconOnly ? entry.label : undefined}
       sx={{
         fontSize: 13,
         fontWeight: 500,
@@ -180,7 +180,8 @@ function FolderEntryButton(props: {
       ) : (
         <span ref={labelRef}>{entry.label}</span>
       )}
-    </Button>
+      </Button>
+    </Tooltip>
   );
 }
 

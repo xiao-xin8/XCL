@@ -754,12 +754,6 @@ export type LaunchEvent =
   | ({ kind: "status" } & LaunchStatus)
   | ({ kind: "log" } & LaunchLog);
 
-export type JavaInfo = {
-  path: string;
-  version: string;
-  major: number;
-};
-
 // ---------- Java 运行时（对应 xcl-service::java_runtime::JavaComponent） ----------
 
 /** 本机探测到的一个 Java（对应 xcl-service::java_runtime::SystemJava） */
@@ -927,6 +921,119 @@ export type ServerStatsData = {
   stats: Record<string, ServerStat>;
 };
 
+/**
+ * 积分任务中心（`GET /v1/points/tasks`）。
+ *
+ * 数值全部由服务端下发，前端不写死任何一个 —— 连签周期、每档奖励、
+ * 每日上限都改在 `xcld` 的 `internal/api/points.go`。
+ */
+export type PointsTasksData = {
+  points: number;
+  totalEarned: number;
+  checkinCount: number;
+  streakDays: number;
+  alreadyCheckinToday: boolean;
+  tasks: {
+    checkin: {
+      done: boolean;
+      streak: number;
+      /** 连签周期（当前 7 天） */
+      cycle: number;
+      basePoints: number;
+      bonusPoints: number;
+      /** 本轮已签天数（streak % cycle） */
+      progress: number;
+    };
+    publicTexture: { count: number; max: number; pointsEach: number };
+    online: { done: boolean; points: number };
+    playtime: {
+      totalSec: number;
+      /** 已发过奖励的时长水位（只增不回退） */
+      awardedSec: number;
+      pointsPerChunk: number;
+      chunkSec: number;
+      /** 本次进页面刚补发的分 */
+      gainedNow: number;
+    };
+  };
+  renameCards: number;
+  renameCardCost: number;
+  /** 最近 20 条，新到旧；`createdAt` 是毫秒 */
+  history: PointsLedgerRow[];
+};
+
+export type PointsLedgerRow = {
+  amount: number;
+  /** checkin / streak_bonus / public_texture / online / playtime / admin_grant / redeem */
+  type: string;
+  note: string | null;
+  /** Unix 毫秒 */
+  createdAt: number;
+};
+
+/** 签到结果。重复签到是 `ok=false, already=true`，不是错误。 */
+export type CheckinResult = {
+  ok: boolean;
+  already: boolean;
+  gained: number;
+  streak: number;
+  bonus: boolean;
+  points: number;
+  checkinCount: number;
+  streakDays: number;
+};
+
+/** 积分账户总览（`GET /v1/points`），比任务接口轻，不带流水。 */
+export type PointsOverview = {
+  points: number;
+  totalEarned: number;
+  checkinCount: number;
+  streakDays: number;
+  todayCheckedIn: boolean;
+  publicTextureToday: number;
+  publicTextureMax: number;
+  renameCards: number;
+};
+
+/** 兑换目录的一项。`type` 是 `tool`（站内道具）或 `item`（游戏物品）。 */
+export type CatalogItem = {
+  key: string;
+  type: "tool" | "item";
+  name: string;
+  desc: string;
+  cost: number;
+  /** MC 纹理路径，形如 `item/diamond`、`block/shulker_box` */
+  icon?: string;
+  payload?: unknown;
+};
+
+/**
+ * 仓库里的一件东西。
+ *
+ * `usedAt` 是**秒**、`createdAt` 是**毫秒**（服务端原样如此，别再换算一次）。
+ * `serverId` 是发货目标服；名称要自己拿 `delivery-servers` 对，xcld 不返回服名。
+ */
+export type VaultItem = {
+  id: string;
+  item: string;
+  itemType: "tool" | "item";
+  payload: string | null;
+  name: string;
+  desc: string;
+  icon: string;
+  refId: string;
+  serverId: string;
+  /** 发货指令状态：pending / issued / done / failed；空串表示没有关联指令 */
+  refStatus: string;
+  usedAt: number;
+  createdAt: number;
+};
+
+export type RedeemResult = { message: string; points: number };
+export type DeliveryServer = { id: string; name: string };
+export type SendItemResult = { message: string; refId: string };
+export type RenameResult = { message: string; logout: boolean };
+
 /** 第三方服务器上的一个角色 */
 export type AuthlibProfile = {
   /** 32 位十六进制、无横杠 */
@@ -1014,7 +1121,7 @@ export type SourceStrategy = "mirrorFirst" | "auto" | "officialFirst";
 export type { AccentKey } from "../theme";
 
 /** 启动时打开哪一页 */
-export type StartPage = "last" | "launch" | "download" | "setting";
+export type StartPage = "last" | "home" | "launch" | "download" | "setting";
 
 /** 主题模式 */
 export type ThemePreference = "system" | "light" | "dark";
@@ -1112,6 +1219,8 @@ export type AppConfig = {
     showConnectTab: boolean;
     /** 是否在顶部显示「账号」页签（只影响入口，XCL 登录态不动） */
     showAccountTab: boolean;
+    /** 是否启用「首页」（可编辑小组件画布）；关掉时页签与起始页选项一起收起 */
+    homeEnabled: boolean;
     /** 首页最后选中的版本 id；空串 = 还没选过，回退到列表第一个 */
     selectedVersion: string;
   };

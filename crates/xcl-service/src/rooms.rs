@@ -143,7 +143,6 @@ pub async fn list(
     page: u32,
     online_only: bool,
 ) -> Result<RoomPage, AppError> {
-    let token = require_token(state, "浏览房间")?;
     let mut url = format!(
         "{}/v1/rooms?page={}&online={}",
         connect_account::server(),
@@ -155,10 +154,13 @@ pub async fn list(
         url.push_str("&q=");
         url.push_str(&urlencode(query));
     }
-    let resp = client()
-        .get(&url)
-        .timeout(TIMEOUT)
-        .bearer_auth(&token)
+    // 大厅是公开的：没登录也能看。带上令牌只是为了让服务端把 mine 标出来，
+    // 没登录的服务端一律当游客。
+    let mut req = client().get(&url).timeout(TIMEOUT);
+    if let Some(token) = connect_account::token(state) {
+        req = req.bearer_auth(token);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|err| network_error("读取房间列表", err))?;
@@ -381,13 +383,15 @@ pub async fn upload_cover(state: &AppState, no: &str, bytes: &[u8]) -> Result<()
 const WAIT_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// 拉一次房间详情。
+///
+/// 和列表一样允许匿名：从大厅点进概览页时可能还没登录。
 pub async fn get(state: &AppState, no: &str) -> Result<RoomSummary, AppError> {
-    let token = require_token(state, "读取房间")?;
     let url = format!("{}/v1/rooms/{}", connect_account::server(), no);
-    let resp = client()
-        .get(&url)
-        .timeout(TIMEOUT)
-        .bearer_auth(&token)
+    let mut req = client().get(&url).timeout(TIMEOUT);
+    if let Some(token) = connect_account::token(state) {
+        req = req.bearer_auth(token);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|err| network_error("读取房间", err))?;

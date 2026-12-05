@@ -35,8 +35,3 @@ export function useScrollRestore(id: string) {
 
   return { ref, save, restore };
 }
-
-/** 丢掉某个列表的记忆（比如它被彻底删掉了）。 */
-export function forgetScroll(id: string): void {
-  positions.delete(id);
-}

@@ -7,6 +7,7 @@ import Loading from "./components/Loading";
 import WindowResizeZones from "./components/WindowResizeZones";
 import DownloadDock from "./components/DownloadDock";
 import RoomDock from "./components/RoomDock";
+import HomeDoneDock from "./components/HomeDoneDock";
 import { FloatingStack } from "./components/FloatingStack";
 import { DownloadProvider } from "./components/DownloadProvider";
 import ErrorBoundary from "./components/ErrorBoundary";
@@ -17,17 +18,19 @@ import { useUpdateState } from "./lib/updateContext";
 import { ToastProvider } from "./components/Toast";
 import PageTransition from "./motion/PageTransition";
 import { bindNavigate, publishNav } from "./lib/appNav";
+import { exitEdit } from "./lib/homeEdit";
 import { createAppTheme, type ThemeMode } from "./theme";
 import { animationsEnabled, setAppearance, useAppearance } from "./lib/appearance";
 import type { AppConfig, StartPage } from "./lib/types";
 
 // 启动页首屏要用，保持静态；下载页和设置页切过去时再取（都是本地 chunk）
+const HomePage = lazy(() => import("./components/home/HomePage"));
 const DownloadPage = lazy(() => import("./components/DownloadPage"));
 const AccountTab = lazy(() => import("./components/AccountTab"));
 const ConnectPage = lazy(() => import("./components/ConnectPage"));
 const SettingsPage = lazy(() => import("./components/settings/SettingsPage"));
 
-const NAV_KEYS: NavKey[] = ["launch", "account", "download", "connect", "setting"];
+const NAV_KEYS: NavKey[] = ["home", "launch", "account", "download", "connect", "setting"];
 
 /** 懒加载页面的占位：整块居中，和全局加载指示器一个尺寸。 */
 function PageLoading() {
@@ -43,8 +46,14 @@ function isNavKey(value: string | null | undefined): value is NavKey {
 }
 
 /** 起始页 / 上次页签 → 真的能显示的页签。认不出来（老配置里的「实例页」）就回启动页。 */
-function resolveStart(startPage: StartPage, lastTab: string): NavKey {
+function resolveStart(
+  startPage: StartPage,
+  lastTab: string,
+  homeEnabled: boolean,
+): NavKey {
   const wanted = startPage === "last" ? lastTab : (startPage as string);
+  // 首页功能关掉时，配置里那个 `home` 不能落空 —— 直接回启动页
+  if (wanted === "home" && !homeEnabled) return "launch";
   return isNavKey(wanted) ? wanted : "launch";
 }
 
@@ -83,7 +92,11 @@ export default function App(props: {
    */
   const [nav, setNav] = useState<NavKey>(() =>
     bootstrap
-      ? resolveStart(bootstrap.ui.startPage, bootstrap.ui.lastTab)
+      ? resolveStart(
+          bootstrap.ui.startPage,
+          bootstrap.ui.lastTab,
+          bootstrap.ui.homeEnabled ?? false,
+        )
       : "launch",
   );
   const [systemDark, setSystemDark] = useState(
@@ -95,21 +108,27 @@ export default function App(props: {
   // 设置里可以关掉「联机」页签。配置是启动时读的，所以改完下次生效（同「启动行为」那一组）。
   const showConnectTab = bootstrap?.ui.showConnectTab ?? true;
   const showAccountTab = bootstrap?.ui.showAccountTab ?? true;
+  const showHomeTab = bootstrap?.ui.homeEnabled ?? false;
   const navItems = useMemo(
     () =>
       NAV.filter(
         (item) =>
+          (showHomeTab || item.key !== "home") &&
           (showConnectTab || item.key !== "connect") &&
           (showAccountTab || item.key !== "account"),
       ),
-    [showConnectTab, showAccountTab],
+    [showHomeTab, showConnectTab, showAccountTab],
   );
   // 页签被关掉时如果正停在那一页，退回启动页，别让界面空着
   useEffect(() => {
-    if ((!showConnectTab && nav === "connect") || (!showAccountTab && nav === "account")) {
+    if (
+      (!showHomeTab && nav === "home") ||
+      (!showConnectTab && nav === "connect") ||
+      (!showAccountTab && nav === "account")
+    ) {
       setNav("launch");
     }
-  }, [showConnectTab, showAccountTab, nav]);
+  }, [showHomeTab, showConnectTab, showAccountTab, nav]);
 
   /**
    * 让深层组件（整合包装完）能把界面送回启动页。
@@ -121,6 +140,14 @@ export default function App(props: {
   // 当前页签的镜像：右下角的联机悬浮球靠它判断「现在是不是就停在联机页」
   useEffect(() => {
     publishNav(nav);
+  }, [nav]);
+
+  // 离开首页就退出编辑态：下次进来应该是一张干净的画布，
+  // 不然用户会看到一堆虚线和手柄，以为界面坏了。
+  // 放在这里而不是首页的 unmount 里：StrictMode 会双跑 effect，
+  // unmount 清理会把「从设置页跳进来」时预设的编辑态一起清掉。
+  useEffect(() => {
+    if (nav !== "home") exitEdit();
   }, [nav]);
 
   // themeMode = system 时跟随操作系统
@@ -211,6 +238,13 @@ export default function App(props: {
                       <PageTransition
                         pageKey={nav}
                         render={(key) => {
+                          if (key === "home") {
+                            return (
+                              <Suspense fallback={<PageLoading />}>
+                                <HomePage />
+                              </Suspense>
+                            );
+                          }
                           if (key === "download") {
                             return (
                               <Suspense fallback={<PageLoading />}>
@@ -247,12 +281,13 @@ export default function App(props: {
                   {/* 窗口边缘缩放热区：自绘标题栏下把原生 resize 边框加宽到好瞄 */}
                   <WindowResizeZones />
                   {/*
-                    右下角的球统一排队：下载球贴角落，联机球排在它上面。
+                    右下角的球统一排队：下载球贴角落，联机球、完成球依次往上排。
                     先渲染的贴右下角（`column-reverse`），所以下载球在前。
                   */}
                   <FloatingStack>
                     <DownloadDock />
                     <RoomDock />
+                    <HomeDoneDock />
                   </FloatingStack>
                 </UpdateGate>
               </ErrorBoundary>

@@ -1,10 +1,13 @@
 import type { AppConfig } from "../../lib/types";
 import type { ConfigPatch } from "../../lib/config";
+import { requestEditEntry } from "../../lib/homeEdit";
+import { Button } from "@mui/material";
 import SettingGroup from "./SettingGroup";
-import { SelectRow, SwitchRow } from "./controls";
+import { ActionRow, SelectRow, SwitchRow } from "./controls";
 
 const START_OPTIONS = [
   { value: "last", label: "记住上次的页面" },
+  { value: "home", label: "首页" },
   { value: "launch", label: "启动页" },
   { value: "download", label: "下载页" },
   { value: "setting", label: "设置页" },
@@ -34,9 +37,32 @@ export default function UiSection(props: {
           title="启动时打开"
           desc="默认记住你上次停在哪，也可以钉死在某一页。"
           value={ui.startPage}
-          options={[...START_OPTIONS]}
+          options={
+            ui.homeEnabled
+              ? [...START_OPTIONS]
+              : START_OPTIONS.filter((option) => option.value !== "home")
+          }
           onChange={(next) => patch({ ui: { startPage: next } })}
           width={190}
+        />
+
+        <SwitchRow
+          title="首页"
+          desc="可自由编排的小组件画布。打开后顶部多一个「首页」，启动时默认进它；关掉只是不显示，布局不会删。下次启动生效。"
+          checked={ui.homeEnabled}
+          onChange={(next) =>
+            patch({
+              ui: {
+                homeEnabled: next,
+                // 开关和起始页联动：不留「开关说进首页、下拉说进下载页」这种自相矛盾的状态
+                startPage: next
+                  ? "home"
+                  : ui.startPage === "home"
+                    ? "last"
+                    : ui.startPage,
+              },
+            })
+          }
         />
 
         <SwitchRow
@@ -59,6 +85,19 @@ export default function UiSection(props: {
           checked={ui.showAccountTab}
           onChange={(next) => patch({ ui: { showAccountTab: next } })}
         />
+
+        <ActionRow
+          title="编辑首页布局"
+          desc="跳到首页并进入编辑模式。首页上的编辑入口删掉之后，这里是唯一入口。"
+        >
+          <Button
+            size="small"
+            onClick={requestEditEntry}
+            disabled={!ui.homeEnabled}
+          >
+            打开
+          </Button>
+        </ActionRow>
       </SettingGroup>
 
       <SettingGroup title="窗口" desc="关掉窗口之后想怎样。">

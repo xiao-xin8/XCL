@@ -7,10 +7,12 @@ import {
   DialogContent,
   DialogTitle,
   TextField,
+  Tooltip,
   Typography,
   alpha,
 } from "@mui/material";
 import { loadCatalog } from "../../lib/blocks";
+import { itemLabelOf } from "../../lib/itemNames";
 import type { BlockEntry, BlockTexture } from "../../lib/types";
 
 const MAX_LISTED = 200;
@@ -52,7 +54,7 @@ export default function AddBlockDialog(props: {
       if (!q) return true;
       return (
         entry.name.toLowerCase().includes(q) ||
-        entry.label.toLowerCase().includes(q)
+        itemLabelOf(entry.name, entry.label).toLowerCase().includes(q)
       );
     });
     return matched.slice(0, MAX_LISTED);
@@ -113,12 +115,13 @@ export default function AddBlockDialog(props: {
             >
               {filtered.map((entry) => {
                 const tex = textures[entry.name];
+                // 名表以本地为准，后端 label 只兜底
+                const label = itemLabelOf(entry.name, entry.label);
                 return (
-                  <Box
-                    key={entry.name}
-                    onClick={() => onPick(entry.name)}
-                    title={entry.name}
-                    sx={{
+                  <Tooltip key={entry.name} title={label} arrow placement="top">
+                    <Box
+                      onClick={() => onPick(entry.name)}
+                      sx={{
                       display: "flex",
                       flexDirection: "column",
                       alignItems: "center",
@@ -155,9 +158,10 @@ export default function AddBlockDialog(props: {
                       }}
                       noWrap
                     >
-                      {entry.label}
+                      {label}
                     </Typography>
                   </Box>
+                  </Tooltip>
                 );
               })}
             </Box>

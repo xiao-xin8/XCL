@@ -83,6 +83,16 @@ export const CONTENT_FADE = {
 } as const;
 
 /**
+ * 物品栏图标逐个淡入的间隔。
+ *
+ * 同一屏几十个图标要是同时亮起来，看起来就是「整块刷出来」；
+ * 按槽位顺序每个晚 10ms，视觉上是从左到右一格一格落位。
+ */
+export const ITEM_FADE = {
+  stagger: 10,
+} as const;
+
+/**
  * 悬浮球（下载队列入口）：从 0.4 缩放弹进来、缩回 0.6 退场。
  * 跟页面块一样只动 `transform` / `opacity`。
  */
@@ -126,6 +136,29 @@ export const CARD_MOTION = {
   exitDuration: 210,
   exitDistance: 56,
   exitScale: 0.96,
+} as const;
+
+/**
+ * 首页编辑器的交互动画。
+ *
+ * **这一组不受「动画强度」开关影响**（产品定死）：编辑态里每一次状态变化
+ * 都必须有过渡 —— 球长成面板、面板收回成球、组件落位、选中、删除 ——
+ * 没有动画的切换一律算 bug。它是操作反馈，不是装饰。
+ * 页面级切换（`PageTransition`）仍然尊重全局开关。
+ */
+export const HOME_MOTION = {
+  /** 让位 / 落位的 FLIP 位移 */
+  settle: 180,
+  /** 拖拽幽灵落地后淡出 */
+  drop: 130,
+  /** 球 ↔ 面板：生长 / 收回 */
+  grow: 300,
+  /** 球组淡入淡出、面板内容交叉切换 */
+  fade: 160,
+  /** 选中描边、手柄与删除按钮出现 */
+  select: 140,
+  /** 组件被删除时的退场（缩一点 + 淡出） */
+  remove: 150,
 } as const;
 
 export const DISTANCE = {

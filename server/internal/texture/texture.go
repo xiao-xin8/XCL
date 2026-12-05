@@ -46,12 +46,19 @@ const (
 	Cape
 )
 
-// 尺寸规则（照客户端实际渲染能力，不放宽）：
-//   - 皮肤：现代格式必须是正方形，64 的 1~4 倍（64/128/192/256）；
+// 尺寸规则：
+//   - 皮肤：现代格式是 64 的整数倍正方形（64/128/192/256/512…）；
 //     旧格式只接受原尺寸 64×32 —— 128×64 这种「2 倍旧版」客户端会画花，
 //     宁可拒掉让重传，也别放进游戏里出洋相。
-//   - 披风：64×32，或它的等比倍数（128×64 是常见的高清披风）。
-const maxSkinScale = 4
+//   - 披风：64×32 的等比倍数（128×64、512×256、2560×1280 都是常见的高清披风）。
+//
+// 上限只用来挡住「一眼不是贴图的巨型文件」，不参与兼容性判断：
+// 原版客户端只认 64×64 / 64×32，高清要靠 OptiFine 或 HD 皮肤 Mod（512、甚至更高），
+// 能不能显示由玩家客户端决定，不该由账号服务替他们拒绝。
+const (
+	maxSkinSide  = 1024
+	maxCapeWidth = 4096
+)
 
 // Validate 校验 PNG 与尺寸。返回宽高，方便日志里记下传了什么。
 func Validate(kind Kind, data []byte) (int, int, error) {
@@ -62,22 +69,23 @@ func Validate(kind Kind, data []byte) (int, int, error) {
 	w, h := cfg.Width, cfg.Height
 
 	if kind == Cape {
-		if w%64 == 0 && h%32 == 0 && w/64 == h/32 && w/64 >= 1 && w/64 <= maxSkinScale {
+		if w%64 == 0 && h%32 == 0 && w/64 == h/32 && w >= 64 && w <= maxCapeWidth {
 			return w, h, nil
 		}
-		return w, h, fmt.Errorf("%w：披风应为 64×32 的等比倍数，实际 %d×%d", ErrBadSize, w, h)
+		return w, h, fmt.Errorf("%w：披风应为 64×32 的等比倍数（最宽 %d），实际 %d×%d",
+			ErrBadSize, maxCapeWidth, w, h)
 	}
 
 	// 现代格式：正方形，64 的整数倍
-	if w == h && w%64 == 0 && w/64 >= 1 && w/64 <= maxSkinScale {
+	if w == h && w%64 == 0 && w >= 64 && w <= maxSkinSide {
 		return w, h, nil
 	}
 	// 旧格式：只有原尺寸
 	if w == 64 && h == 32 {
 		return w, h, nil
 	}
-	return w, h, fmt.Errorf("%w：皮肤应为 64×64（或 128/192/256 正方形）或 64×32，实际 %d×%d",
-		ErrBadSize, w, h)
+	return w, h, fmt.Errorf("%w：皮肤应为 64 的整数倍正方形（64~%d）或 64×32，实际 %d×%d",
+		ErrBadSize, maxSkinSide, w, h)
 }
 
 // Hash 是内容寻址用的地址：sha256 十六进制。

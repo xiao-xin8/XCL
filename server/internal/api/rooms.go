@@ -158,11 +158,10 @@ type roomSessionReq struct {
 
 // ---------- 列表 ----------
 
+// 大厅是公开的：不登录也能看（先让人看见有什么房间，再决定要不要登录）。
+// 匿名时 user.ID 为 0，`viewOfRoom` 会把 mine 判成 false。
 func (s *Server) handleRoomsList(w http.ResponseWriter, r *http.Request) {
-	_, user, ok := s.current(w, r)
-	if !ok {
-		return
-	}
+	user := s.optionalUser(r)
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if utf8.RuneCountInString(q) > maxRoomName {
 		q = ""
@@ -321,10 +320,8 @@ func (s *Server) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRoomGet(w http.ResponseWriter, r *http.Request) {
-	_, user, ok := s.current(w, r)
-	if !ok {
-		return
-	}
+	// 同样允许匿名：从大厅点进概览页时可能还没登录。
+	user := s.optionalUser(r)
 	no := r.PathValue("no")
 	if !validRoomNo(no) {
 		s.writeError(w, http.StatusNotFound, "not_found", "房间不存在")

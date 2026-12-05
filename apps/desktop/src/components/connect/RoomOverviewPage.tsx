@@ -36,13 +36,31 @@ export function RoomOverviewPage(props: {
   busy: boolean;
   /** 开房 / 加入失败的原因（原样给后端那句） */
   error: string | null;
+  /** 登录 + 联机组件都就绪：只有这时才给「进入 / 加入」按钮 */
+  canPlay: boolean;
+  needLogin: boolean;
+  onNeedLogin: () => void;
+  onNeedModule: () => void;
   onJoin: (password: string) => void;
   onOpen: () => void;
   onDelete: () => void;
   /** 自己的房间：进「房间设置」（和创建房间共用同一张表单） */
   onSettings: () => void;
 }) {
-  const { room, openHere, busy, error, onJoin, onOpen, onDelete, onSettings } = props;
+  const {
+    room,
+    openHere,
+    busy,
+    error,
+    canPlay,
+    needLogin,
+    onNeedLogin,
+    onNeedModule,
+    onJoin,
+    onOpen,
+    onDelete,
+    onSettings,
+  } = props;
 
   // 列表可能是几十秒前缓存的：进来先拉一次真实在线状态
   const [live, setLive] = useState(room);
@@ -263,9 +281,11 @@ export function RoomOverviewPage(props: {
       <SettingGroup
         title={isOwn ? "进入" : "加入"}
         desc={
-          isOwn
-            ? "进入后把房号发给好友，他们在游戏「多人游戏 → 直接连接」里进你这条地址。"
-            : "点下面的按钮就会开始组网，进房后能看到进服地址。"
+          !canPlay
+            ? "房间信息可以先看，进房间要先完成上面的那一步。"
+            : isOwn
+              ? "进入后把房号发给好友，他们在游戏「多人游戏 → 直接连接」里进你这条地址。"
+              : "点下面的按钮就会开始组网，进房后能看到进服地址。"
         }
       >
         <Box>
@@ -284,6 +304,23 @@ export function RoomOverviewPage(props: {
           )}
 
           <Box sx={{ px: 2, py: 1.5 }}>
+            {!canPlay ? (
+              /* 门槛没过的样子：房间照看，只把「进房间」换成下一步该做的事。
+                 按钮和「加入房间」同宽（铺满这一栏），不要缩成一个窄条。 */
+              <Box>
+                <Button
+                  variant="contained"
+                  fullWidth
+                  sx={BUTTON_SX}
+                  onClick={needLogin ? onNeedLogin : onNeedModule}
+                >
+                  {needLogin ? "登录 / 注册" : "下载联机组件"}
+                </Button>
+                {error && (
+                  <Typography sx={{ fontSize: 12, color: "error.main", mt: 1 }}>{error}</Typography>
+                )}
+              </Box>
+            ) : (
             <Stack direction="row" sx={{ gap: 1 }}>
               {/*
                 主按钮用 flex:1，不要用 fullWidth。
@@ -318,6 +355,7 @@ export function RoomOverviewPage(props: {
                 </Button>
               )}
             </Stack>
+            )}
 
             {isOwn && live.online && !openHere && (
               <Typography sx={{ fontSize: 12, color: "text.secondary", mt: 1, lineHeight: 1.7 }}>

@@ -56,6 +56,10 @@ export function ModuleCard({
           <Typography sx={{ fontSize: 12.5, color: "text.secondary", mt: 1.5 }}>
             正在准备组件（校验 + 解压）…
           </Typography>
+        ) : status.ready ? (
+          <Typography sx={{ fontSize: 12.5, color: "text.secondary", mt: 1.5 }}>
+            组件已就绪，可以创建和加入房间了。
+          </Typography>
         ) : (
           <Button
             variant="contained"

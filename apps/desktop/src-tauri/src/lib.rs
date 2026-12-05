@@ -1,4 +1,4 @@
-//! XCL 桌面外壳。
+﻿//! XCL 桌面外壳。
 //!
 //! 职责边界：只做 IPC 编排。任何业务逻辑都应落在 `crates/` 下的库中，
 //! 这里只负责把命令转成库调用、把事件转给前端。
@@ -80,8 +80,22 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             window::open_main(app);
         }))
-        // 窗口大小/位置记忆：官方标准插件，退出时自动落盘、启动时自动恢复。
-        .plugin(tauri_plugin_window_state::Builder::new().build())
+        // 窗口大小/位置记忆：官方标准插件，退出时落盘。
+        //
+        // 恢复由 setup 自己做，插件的「窗口就绪即恢复」必须关掉：插件默认 flags
+        // 是 all，其中 VISIBLE 会在窗口创建阶段就 `show()` —— 那时 WebView 一帧
+        // 都没画，窗口又是最大化状态，看到的就是一块黑底加一次最大化动画。
+        // 所以这里只声明要记哪些字段，并把主窗口从「自动恢复」里摘出去。
+        .plugin(
+            tauri_plugin_window_state::Builder::new()
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::SIZE
+                        | tauri_plugin_window_state::StateFlags::POSITION
+                        | tauri_plugin_window_state::StateFlags::MAXIMIZED,
+                )
+                .skip_initial_state(window::MAIN_LABEL)
+                .build(),
+        )
         // 选目录（Mod 手动安装）。只在 Rust 侧调用，不需要前端权限。
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -104,9 +118,8 @@ pub fn run() {
             logging::set_level(state.config().log.level);
 
             // 在窗口「首次显示之前」把上次的大小/位置/最大化状态恢复掉。
-            // 插件的 on_window_ready 恢复发生在窗口已按 conf 默认尺寸显示之后，
-            // 会看到先小一下再跳大；conf 配了 visible:false，这里恢复完再
-            // show，从第一帧起就是最终的窗口大小。
+            // 插件的自动恢复已经关掉（见上面注册处），只留这一次，避免同一份状态
+            // 被写两遍、还互相打架。
             if let Some(window) = app.get_webview_window("main") {
                 if state.config().ui.remember_window {
                     match window.restore_state(
@@ -121,10 +134,10 @@ pub fn run() {
                         }
                     }
                 }
-                // VISIBLE flag 没交给插件（上次最小化时退出会存到 invisible），
-                // 显示与否由我们决定：主窗口必须总可见
-                let _ = window.show();
             }
+            // 恢复完仍不 show：等前端首帧画好再露面（`app_ready`），
+            // 前端没起来就在兜底时间到点显示。见 `window::arm_show`。
+            window::arm_show(app.handle());
             // 存成 Arc：下载任务要在后台存活，命令结束后仍需持有状态
             let prefetch_state = Arc::clone(&state);
             // 启动备份检查：上次关闭启动器时错过的退出 / 定时备份在这里补。
@@ -147,7 +160,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
-            commands::app_paths,
+            commands::app_ready,
             commands::connect_module_status,
             commands::connect_module_install,
             commands::connect_scan_port,
@@ -159,7 +172,6 @@ pub fn run() {
             commands::room_create,
             commands::room_update,
             commands::room_delete,
-            commands::room_join,
             commands::room_get,
             commands::rooms_watch,
             commands::rooms_unwatch,
@@ -172,19 +184,22 @@ pub fn run() {
             commands::connect_account_send_code,
             commands::connect_account_reset_password,
             commands::connect_account_logout,
-            commands::connect_account_refresh,
             commands::connect_account_check,
             commands::connect_account_profile,
-            commands::connect_account_bridge,
             commands::connect_account_server_stats,
+            commands::connect_account_points_tasks,
+            commands::connect_account_points_checkin,
+            commands::connect_account_points_overview,
+            commands::connect_account_points_catalog,
+            commands::connect_account_points_vault,
+            commands::connect_account_points_redeem,
+            commands::connect_account_points_delivery_servers,
+            commands::connect_account_points_send_item,
+            commands::connect_account_points_rename,
             commands::connect_account_change_password,
             commands::connect_account_appearance,
-            commands::connect_account_skin_render,
-            commands::connect_account_upload_skin,
-            commands::connect_account_upload_avatar,
             commands::connect_account_upload_avatar_bytes,
             commands::connect_account_textures,
-            commands::connect_account_upload_texture,
             commands::connect_account_upload_texture_bytes,
             commands::connect_account_equip_texture,
             commands::connect_account_apply_texture_url,
@@ -246,7 +261,6 @@ pub fn run() {
             commands::version_isolation,
             commands::version_set_isolation,
             commands::version_open_folder,
-            commands::java_list,
             commands::java_detected,
             commands::java_components,
             commands::java_install,
@@ -282,9 +296,9 @@ pub fn run() {
             commands::save_map_heights,
             commands::save_map_terrain,
             commands::save_block_catalog,
+            commands::item_labels,
             commands::save_edit_fill,
             commands::save_block_textures,
-            commands::blueprint_load,
             commands::blueprint_pick,
             commands::blueprint_paste,
             commands::save_open_folder,
@@ -302,6 +316,9 @@ pub fn run() {
             commands::content_toggle,
             commands::content_delete,
             commands::content_install_local,
+            commands::home_get,
+            commands::home_save,
+            commands::home_reset,
             commands::ping
         ])
         .build(tauri::generate_context!())

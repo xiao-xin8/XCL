@@ -65,7 +65,10 @@ pub async fn room_update(
     game_version: Option<String>,
     loader: Option<String>,
     max_players: Option<u16>,
-    rotate: bool,
+    // 必须写 `Option`：Tauri 对非 Option 参数要求调用方一定要给这个键，
+    // 前端不传（它是「换网络密钥」这种可选动作）就会直接报
+    // `missing required key rotate`，整次保存都失败。
+    rotate: Option<bool>,
 ) -> Result<RoomSummary, AppError> {
     xcl_service::rooms::update(
         state.inner().as_ref(),
@@ -78,7 +81,7 @@ pub async fn room_update(
             game_version,
             loader,
             max_players,
-            rotate,
+            rotate: rotate.unwrap_or(false),
         },
     )
     .await
@@ -88,16 +91,6 @@ pub async fn room_update(
 #[tauri::command]
 pub async fn room_delete(state: State<'_, Arc<AppState>>, no: String) -> Result<(), AppError> {
     xcl_service::rooms::delete(state.inner().as_ref(), &no).await
-}
-
-/// 房号 + 密码换组网信息（还没起进程）。
-#[tauri::command]
-pub async fn room_join(
-    state: State<'_, Arc<AppState>>,
-    no: String,
-    password: String,
-) -> Result<JoinTicket, AppError> {
-    xcl_service::rooms::join(state.inner().as_ref(), &no, &password).await
 }
 
 /// 开房：向云端取这套房间的组网身份 → 扫本机游戏端口 → 起房主进程。
